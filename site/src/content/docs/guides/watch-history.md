@@ -23,6 +23,7 @@ Each path can also be a list, for more than one export from the same service.
 A few differences to know:
 
 - **Disney+** exports every profile on the account. Set `disney_profiles` in `config.local.yaml` to the profile names to keep, for example `disney_profiles: ["Alex"]`.
+- **Netflix** also exports every profile. `netflix_profiles` works the same way, for example `netflix_profiles: ["Alex"]`. Both lists can also be set in Settings.
 - **Max** exports have no watch dates, so Max titles sort last in Archive's Recently watched, and each title counts once.
 After adding a newer export, press **Refresh data** in Settings, or run `./recommend setup --refresh-data`.
 

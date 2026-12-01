@@ -3435,6 +3435,7 @@ def _render_settings_page(
         reload_deferred=reload_deferred,
         keys=_settings_keys(), keys_saved=keys_saved,
         exports=_settings_exports(), disney_profiles=", ".join(config.DISNEY_PROFILES),
+        netflix_profiles=", ".join(config.NETFLIX_PROFILES),
         is_set_up=_is_set_up(), checklist=_first_run_checklist(), setup_run=setup_runs.current(),
         rebuild_action=_REBUILD_ACTIONS.get(rebuild_command or ""),
         backup_saved=backup_saved, backup_running=_backup_running(),
@@ -3730,6 +3731,10 @@ def settings_save() -> str:
         profiles = [name.strip() for name in form["disney_profiles"].split(",") if name.strip()]
         exports_changed = exports_changed or profiles != list(config.DISNEY_PROFILES)
         cfg["disney_profiles"] = profiles
+    if "netflix_profiles" in form:
+        profiles = [name.strip() for name in form["netflix_profiles"].split(",") if name.strip()]
+        exports_changed = exports_changed or profiles != list(config.NETFLIX_PROFILES)
+        cfg["netflix_profiles"] = profiles
 
     updated_cfg = _resolve_settings_config(cfg)
     refresh_profile, refresh_data = _settings_refresh_flags(current_cfg, updated_cfg)

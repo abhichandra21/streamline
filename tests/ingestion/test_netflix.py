@@ -198,3 +198,32 @@ def test_clean_extraction_bad_zip_after_prior_success_does_not_reuse_stale_csv(t
 
     with pytest.raises(ValueError, match="Invalid zip file"):
         parse(str(bad_export))
+
+
+def test_parse_zip_keeps_only_listed_profiles(tmp_path, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "NETFLIX_PROFILES", ["Main", "Second"])
+    export_path = _write_export_zip(
+        tmp_path,
+        [
+            _row(Title="Inception", **{"Profile Name": "Main"}),
+            _row(Title="Arrival", **{"Profile Name": "Second"}),
+            _row(Title="CoComelon: Season 1: Bath Song (Episode 1)", **{"Profile Name": "Kids"}),
+        ],
+    )
+
+    events = parse(export_path)
+
+    assert sorted(event.title for event in events) == ["Arrival", "Inception"]
+
+
+def test_parse_zip_keeps_every_profile_when_none_are_listed(tmp_path, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
+    export_path = _write_export_zip(
+        tmp_path,
+        [_row(Title="Inception", **{"Profile Name": "Main"}),
+         _row(Title="Arrival", **{"Profile Name": "Kids"})],
+    )
+
+    assert sorted(event.title for event in parse(export_path)) == ["Arrival", "Inception"]

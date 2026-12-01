@@ -1322,6 +1322,26 @@ class TestSettingsExports:
         assert saved["disney_profiles"] == ["Abhishek", "Kids"]
         assert "refresh-data" in resp.headers["Location"]
 
+    def test_netflix_profiles_are_saved_and_ask_for_a_data_refresh(self, client, tmp_path, monkeypatch):
+        import config
+        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        (tmp_path / "data" / "max-export").mkdir(parents=True)
+        monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
+        resp, save = self._post(client, [self.HBO], export_hbo="data/max-export",
+                                netflix_profiles="Ratna, Abhishek")
+
+        assert save.call_args.args[0]["netflix_profiles"] == ["Ratna", "Abhishek"]
+        assert "refresh-data" in resp.headers["Location"]
+
+    def test_settings_shows_the_netflix_profiles_field(self, client, monkeypatch):
+        import config
+        monkeypatch.setattr(config, "NETFLIX_PROFILES", ["Ratna", "Abhishek"])
+
+        page = client.get("/settings").data.decode()
+
+        assert 'name="netflix_profiles"' in page
+        assert 'value="Ratna, Abhishek"' in page
+
     def test_a_config_local_folder_shows_how_to_fix_it(self, client, tmp_path, monkeypatch):
         monkeypatch.setattr(web, "_CONFIG_PATH", tmp_path / "config.yaml")
         (tmp_path / "config.local.yaml").mkdir()
