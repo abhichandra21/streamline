@@ -1325,9 +1325,10 @@ class TestSettingsExports:
     def test_netflix_profiles_are_saved_and_ask_for_a_data_refresh(self, client, tmp_path, monkeypatch):
         import config
         monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
-        (tmp_path / "data" / "max-export").mkdir(parents=True)
+        (tmp_path / "data" / "Max").mkdir(parents=True)
         monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
-        resp, save = self._post(client, [self.HBO], export_hbo="data/max-export",
+        # The Max path stays as saved, so only the Netflix field can ask for the refresh.
+        resp, save = self._post(client, [self.HBO], export_hbo="data/Max",
                                 netflix_profiles="Ratna, Abhishek")
 
         assert save.call_args.args[0]["netflix_profiles"] == ["Ratna", "Abhishek"]
