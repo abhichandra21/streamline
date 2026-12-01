@@ -72,3 +72,5 @@ overrides_path: data/overrides.json
 # Disney+ exports include every family profile. List the profiles to keep
 # (empty list keeps all). Profile names must match the export exactly.
 disney_profiles: []
+# Netflix exports include every profile on the account. Same rules as above.
+netflix_profiles: []
