@@ -1597,6 +1597,7 @@ def run_setup(refresh_profile: bool = False, refresh_data: bool = False, provide
     _print_override_problems(rejected_overrides, duplicate_override_keys)
     if rematch_result:
         _print_rematch_summary(rematch_result)
+    console.print(f"\nAI usage: {llm.usage.summary()}")
     console.print("\n[green]Setup complete![/green]")
 
 
