@@ -21,6 +21,13 @@ _NETFLIX_FIELDS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _keep_every_profile(monkeypatch):
+    # The owner's config.local.yaml may list Netflix profiles; these rows use "Main".
+    import config
+    monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
+
+
 def _make_netflix_csv(rows: list[dict]) -> bytes:
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=_NETFLIX_FIELDS, extrasaction="ignore")
