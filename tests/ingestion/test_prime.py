@@ -138,6 +138,35 @@ def test_parse_zip_classifies_tv_and_movies(tmp_path):
     assert tv_event.timestamp == datetime(2026, 2, 1, 12, 0, 0)
 
 
+def test_parse_zip_ignores_picture_quality_tags(tmp_path):
+    """Newer exports end some titles with a quality tag like "(4K UHD)", and
+    some write "Show -Season 1" with no space after the dash. Both must still
+    land on the show (or the movie) by name."""
+    titles = [
+        "Pilot-Mozart In The Jungle Season 1 (4K UHD)",
+        "Pilot-One Mississippi -Season 1 (4K UHD)",
+        "The Report [Ultra HD]",
+        "War (Hindi)",
+    ]
+    export_path = _write_export_zip(
+        tmp_path,
+        [
+            _row(Title=title, **{"Playback Start Datetime (UTC)": f"2026-02-0{i + 1}T12:00:00Z"})
+            for i, title in enumerate(titles)
+        ],
+    )
+
+    events = parse(export_path)
+
+    assert [(e.content_type, e.series_name) for e in events] == [
+        ("tv", "Mozart In The Jungle"),
+        ("tv", "One Mississippi"),
+        ("movie", "The Report"),
+        ("movie", "War (Hindi)"),
+    ]
+    assert events[0].title == titles[0]
+
+
 def test_parse_zip_sets_platform_and_total_duration_none(tmp_path):
     export_path = _write_export_zip(tmp_path, [_row(Title="Dune"), _row(Title="Arrival")])
 
