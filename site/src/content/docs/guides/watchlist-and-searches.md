@@ -6,6 +6,7 @@ description: Keep titles for later, and go back to past searches.
 ## Watchlist
 
 **Save** a title from any page and it goes to the **Watchlist**.
+Use **Add movie** on the Watchlist to search TMDB by title and save the release you want.
 
 ![Watchlist with five saved titles](../../../assets/screenshots/watchlist.jpg)
 

@@ -1750,6 +1750,82 @@ class TestWatchlistRedirectFallback:
             assert resp.status_code == 200, bad
 
 
+class TestManualWatchlistAdd:
+    @pytest.fixture(autouse=True)
+    def configure_watchlist(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web.config, "EVENT_DB_PATH", str(tmp_path / "watchlist.db"))
+        monkeypatch.setattr(web.config, "FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+        monkeypatch.setattr(web.config, "CACHE_DIR", str(tmp_path / "tmdb"))
+        monkeypatch.setattr(web.config, "TMDB_API_KEY", "test-tmdb-key")
+        monkeypatch.setattr(web, "_user_store_ready", False)
+        monkeypatch.setattr(web, "_ensure_imdb_refresh", lambda: None)
+
+    def test_search_and_save_a_movie_by_release(self, client, monkeypatch):
+        films = {
+            11: {"id": 11, "title": "Sabrina", "release_date": "1954-09-03", "poster_path": "/old.jpg"},
+            22: {"id": 22, "title": "Sabrina", "release_date": "1995-12-15", "poster_path": "/new.jpg"},
+        }
+        search_calls = []
+
+        def tmdb_get(self, endpoint, params=None):
+            if endpoint.startswith("search/"):
+                search_calls.append((endpoint, params))
+                return {"results": list(films.values())}
+            if endpoint.endswith("/watch/providers"):
+                return {"results": {}}
+            if endpoint.startswith("movie/"):
+                return films[int(endpoint.split("/")[1])]
+            raise AssertionError(endpoint)
+
+        monkeypatch.setattr(web.TmdbClient, "_get", tmdb_get)
+        tmdb = web.TmdbClient(web.config.TMDB_API_KEY, web.config.CACHE_DIR)
+        monkeypatch.setattr(web, "_get_context", lambda: MagicMock(tmdb_client=tmdb))
+
+        empty = client.get("/watchlist").get_data(as_text=True)
+        assert "Nothing saved yet" in empty
+        assert "Add movie" in empty
+        assert search_calls == []
+
+        matches = client.get("/watchlist", query_string={"movie": " Sabrina "}).get_data(as_text=True)
+        assert search_calls == [("search/movie", {"query": "Sabrina"})]
+        assert 'aria-label="Save Sabrina (1954)"' in matches
+        assert 'aria-label="Save Sabrina (1995)"' in matches
+        assert "https://image.tmdb.org/t/p/w92/new.jpg" in matches
+        assert web.user_store.list_saved_titles(web.config.EVENT_DB_PATH) == []
+
+        form = _csrf_form(title="Sabrina", content_type="movie", tmdb_id="22", redirect="/watchlist")
+        saved = client.post("/watchlist/save", data=form, follow_redirects=True)
+        assert saved.request.path == "/watchlist"
+        assert b"https://www.themoviedb.org/movie/22" in saved.data
+        assert b"Not on your services" in saved.data
+        assert client.get("/watchlist/export").get_data(as_text=True).count("Sabrina,movie,22,") == 1
+
+        matches = client.get("/watchlist", query_string={"movie": "Sabrina"}).get_data(as_text=True)
+        assert matches.count("Already saved") == 1
+        assert 'aria-label="Save Sabrina (1954)"' in matches
+        assert 'aria-label="Save Sabrina (1995)"' not in matches
+
+        client.post("/watchlist/save", data=form)
+        client.post("/watchlist/save", data={**form, "tmdb_id": "11"})
+        items = web.user_store.list_saved_titles(web.config.EVENT_DB_PATH, status="watchlist")
+        assert sorted(item["tmdb_id"] for item in items) == [11, 22]
+
+    def test_lookup_failure_and_no_matches_have_distinct_messages(self, client, monkeypatch):
+        def tmdb_get(self, endpoint, params=None):
+            if params["query"] == "Offline":
+                raise web.requests.ConnectionError("offline")
+            return {"results": []}
+
+        monkeypatch.setattr(web.TmdbClient, "_get", tmdb_get)
+        unavailable = client.get("/watchlist", query_string={"movie": "Offline"})
+        assert b"TMDB search is unavailable" in unavailable.data
+        no_matches = client.get("/watchlist", query_string={"movie": "No match"})
+        assert b"No movies found" in no_matches.data
+        monkeypatch.setattr(web.config, "TMDB_API_KEY", "")
+        missing_key = client.get("/watchlist", query_string={"movie": "Offline"})
+        assert b"Set a TMDB API key in Settings" in missing_key.data
+
+
 class TestArchiveRoutes:
 
     def test_add_to_archive(self, client, tmp_path, monkeypatch):

@@ -29,6 +29,56 @@
   </div>
 </div>
 
+<details id="wl-add" class="wl-add"{% if movie_search_open %} open{% endif %}>
+  <summary class="btn-ghost">Add movie</summary>
+  <div class="wl-add-panel">
+    <form method="get" action="{{ url_for('watchlist_page', _anchor='wl-add') }}">
+      <label for="wl-movie-title">Movie title</label>
+      <div class="wl-add-search">
+        <input id="wl-movie-title" class="input-field" type="search" name="movie"
+               value="{{ movie_query }}" maxlength="200" required>
+        <button type="submit" class="btn-primary">Search</button>
+      </div>
+    </form>
+
+    {% if movie_error %}
+    <p class="wl-add-message" role="status">{{ movie_error }}</p>
+    {% elif movie_candidates %}
+    <ul class="wl-add-results" aria-label="Movie matches">
+      {% for candidate in movie_candidates %}
+      <li class="wl-add-result">
+        {% if candidate.poster_path %}
+        <img class="wl-add-poster" src="https://image.tmdb.org/t/p/w92{{ candidate.poster_path }}"
+             width="32" height="48" alt="">
+        {% else %}
+        <span class="wl-add-poster" aria-hidden="true"></span>
+        {% endif %}
+        <div class="wl-add-title">
+          <strong>{{ candidate.title }}</strong>
+          {% if candidate.year %}<span class="mono">{{ candidate.year }}</span>{% endif %}
+        </div>
+        {% if candidate.tmdb_id in saved_movie_ids %}
+        <span class="wl-add-saved">Already saved</span>
+        {% else %}
+        <form method="post" action="{{ url_for('watchlist_save') }}">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="title" value="{{ candidate.title }}">
+          <input type="hidden" name="content_type" value="movie">
+          <input type="hidden" name="tmdb_id" value="{{ candidate.tmdb_id }}">
+          <input type="hidden" name="redirect" value="{{ url_for('watchlist_page') }}">
+          <button type="submit" class="btn-ghost"
+                  aria-label="Save {{ candidate.title }}{% if candidate.year %} ({{ candidate.year }}){% endif %}">Save</button>
+        </form>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% elif movie_search_open %}
+    <p class="wl-add-message" role="status">No movies found for “{{ movie_query }}”. Try another title.</p>
+    {% endif %}
+  </div>
+</details>
+
 {% if items %}
 <div id="wl-list" class="wl-grid">
   {% for item in items %}
@@ -133,12 +183,47 @@
 {% else %}
 <div style="padding:4rem 2rem; text-align:center; border:1px dashed var(--border); border-radius:8px;">
   <p class="mono" style="font-size:0.68rem; color:var(--muted); letter-spacing:0.08em;">Nothing saved yet</p>
-  <p style="font-size:0.85rem; color:var(--muted); margin-top:0.5rem;">Search for something and use <span class="mono" style="font-size:0.75rem; color:var(--body);">+ Save</span> to add it here.</p>
+  <p style="font-size:0.85rem; color:var(--muted); margin-top:0.5rem;">Add a movie by title or save something from your recommendations.</p>
   <a href="/" class="btn-ghost" style="display:inline-block; margin-top:1.25rem; padding:0.5rem 1.1rem;">Go to search</a>
 </div>
 {% endif %}
 
 <style>
+  .wl-add { margin-bottom: 1.1rem; scroll-margin-top: 1rem; }
+  .wl-add > summary { display: list-item; width: fit-content; padding: 0.5rem 0.8rem; }
+  .wl-add-panel {
+    max-width: 36rem;
+    margin-top: 0.65rem;
+    padding: 1rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .wl-add-panel label { display: block; margin-bottom: 0.35rem; }
+  .wl-add-search { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+  .wl-add-search input { flex: 1; min-width: min(10rem, 100%); padding: 0.55rem 0.65rem; }
+  .wl-add-search button { padding: 0.55rem 0.85rem; }
+  .wl-add-results { list-style: none; margin: 0.85rem 0 0; padding: 0; }
+  .wl-add-result {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--border);
+  }
+  .wl-add-poster {
+    flex: 0 0 32px;
+    height: 48px;
+    object-fit: cover;
+    border-radius: 3px;
+    background: var(--surface2);
+  }
+  .wl-add-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .wl-add-title .mono { display: block; color: var(--muted); font-size: 0.75rem; }
+  .wl-add-result button { padding: 0.45rem 0.7rem; }
+  .wl-add-saved { color: var(--yours); font-size: 0.8rem; }
+  .wl-add-message { margin-top: 0.75rem; color: var(--muted); }
+
   /* Watchlist is 16 pieces of artwork, not 16 lines of prose -- a grid uses
      the width a full-bleed row cannot. */
   .wl-grid {

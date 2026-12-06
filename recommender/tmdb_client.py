@@ -322,9 +322,9 @@ class TmdbClient:
 
     def get_disambiguation_candidates(
         self, title: str, content_type_hint: str, hints: MatchHints | None = None,
+        *, include_alternate: bool = True,
     ) -> DisambiguationResult:
-        """Search both content types for `title` and return a ranked, deduped
-        candidate list plus per-type search-failure flags.
+        """Return ranked title matches and search-failure flags by content type.
 
         Candidates are deduped by (content_type, tmdb_id) - the same identity
         key the user store uses - since TMDB ids are a separate namespace per
@@ -333,7 +333,9 @@ class TmdbClient:
         alt_type = "movie" if content_type_hint == "tv" else "tv"
 
         hinted_raw, hinted_ok = self._search_candidates_or_error(title, content_type_hint, hints)
-        alt_raw, alt_ok = self._search_candidates_or_error(title, alt_type, hints)
+        alt_raw, alt_ok = [], True
+        if include_alternate:
+            alt_raw, alt_ok = self._search_candidates_or_error(title, alt_type, hints)
 
         merged: dict[tuple[str, int], DisambiguationCandidate] = {}
         for ct, raw_list in ((content_type_hint, hinted_raw), (alt_type, alt_raw)):

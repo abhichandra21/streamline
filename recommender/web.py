@@ -2726,13 +2726,33 @@ def watchlist_page() -> str:
     _ensure_imdb_refresh()
     _ensure_user_store_once()
     items = user_store.list_saved_titles(config.EVENT_DB_PATH, status="watchlist")
+    movie_search_open = "movie" in request.args
+    movie_query = request.args.get("movie", "").strip()[:200]
+    movie_candidates = []
+    movie_error = None
+    if movie_search_open:
+        if not movie_query:
+            movie_error = "Enter a movie title."
+        elif not config.TMDB_API_KEY:
+            movie_error = "Set a TMDB API key in Settings to search for movies."
+        else:
+            tmdb = TmdbClient(api_key=config.TMDB_API_KEY, cache_dir=config.CACHE_DIR)
+            result = tmdb.get_disambiguation_candidates(movie_query, "movie", include_alternate=False)
+            movie_candidates = result.candidates
+            if result.hinted_type_failed:
+                movie_error = "TMDB search is unavailable right now. Try again in a moment."
+
     try:
         ctx = _get_context()
     except Exception:
         ctx = None
     for item in items:
         _decorate_saved_item(item, ctx)
-    return render_template("watchlist.html", items=items)
+    return render_template(
+        "watchlist.html", items=items, movie_search_open=movie_search_open,
+        movie_query=movie_query, movie_candidates=movie_candidates, movie_error=movie_error,
+        saved_movie_ids={item["tmdb_id"] for item in items if item["content_type"] == "movie"},
+    )
 
 
 @app.route("/watchlist/export")
