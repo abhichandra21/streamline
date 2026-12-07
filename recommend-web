@@ -30,12 +30,16 @@ python3 -c "import anthropic, flask, rich" 2>/dev/null || {
 }
 
 # Ask config.py for the app home so the launcher and the app never disagree;
-# a bad STREAMLINE_HOME fails here, before anything runs.
-if ! APP_HOME="$(cd "$SCRIPT_DIR" && "$VENV/bin/python3" -c "import config; print(config.APP_HOME)" 2>&1)"; then
-    echo "$APP_HOME" >&2
-    exit 1
-fi
-LOGFILE="$APP_HOME/logs/web.log"
+# a bad STREAMLINE_HOME or config.local.yaml fails here with its message.
+# Only start, restart and logs need it: stop and status work from the PID file
+# and port, so broken settings never block shutting the app down.
+resolve_app_home() {
+    if ! APP_HOME="$(cd "$SCRIPT_DIR" && "$VENV/bin/python3" -c "import config; print(config.APP_HOME)" 2>&1)"; then
+        echo "$APP_HOME" >&2
+        exit 1
+    fi
+    LOGFILE="$APP_HOME/logs/web.log"
+}
 
 is_running() {
     [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
@@ -55,6 +59,7 @@ wait_for_port() {
 }
 
 start() {
+    resolve_app_home
     if is_running; then
         echo "Already running (PID $(cat "$PIDFILE")). http://$HOST:$PORT"
         return 0
@@ -184,6 +189,7 @@ status() {
 }
 
 logs() {
+    resolve_app_home
     if [ -f "$LOGFILE" ]; then
         tail -${2:-50} "$LOGFILE"
     else
@@ -195,7 +201,8 @@ case "${1:-start}" in
     start)   start ;;
     stop)    stop ;;
     status)  status ;;
-    restart) stop; start ;;
+    # Check the settings before stopping, so a bad setting leaves the app running.
+    restart) resolve_app_home; stop; start ;;
     logs)    logs "$@" ;;
     *)       echo "Usage: $0 {start|stop|status|restart|logs}" ;;
 esac
