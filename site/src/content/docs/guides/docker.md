@@ -33,6 +33,7 @@ docker compose exec streamline ./recommend "gritty British crime drama"
 ```
 
 If your `compose.yaml` still mounts separate `data/`, `recommender/cache/` and `logs/` folders, follow [Upgrading from the old layout](#upgrading-from-the-old-layout) before you pull: the new image reads everything from `config/` and refuses to start against an empty library.
+If the container keeps stopping after an update, `docker compose logs streamline` shows why.
 
 Update to the latest version with:
 

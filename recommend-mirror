@@ -61,7 +61,8 @@ run rsync -a "$HOST:${REMOTE_ROOT#\~/}/recommender/cache/" "$STAGING/cache/"
 echo "Backing up local to $BACKUP"
 run mkdir -p "$BACKUP"
 if [ -f "$LOCAL_ROOT/data/streamline.db" ]; then
-    run sqlite3 "$LOCAL_ROOT/data/streamline.db" ".backup $BACKUP/streamline.db"
+    # Quoted for SQLite too: it splits .backup's argument on spaces.
+    run sqlite3 "$LOCAL_ROOT/data/streamline.db" ".backup '$BACKUP/streamline.db'"
 fi
 [ -f "$LOCAL_ROOT/data/overrides.json" ] && run cp "$LOCAL_ROOT/data/overrides.json" "$BACKUP/overrides.json"
 [ -d "$LOCAL_ROOT/recommender/cache" ] && run mv "$LOCAL_ROOT/recommender/cache" "$BACKUP/cache"
@@ -70,6 +71,8 @@ echo "Swapping in the server's state"
 run rm -f "$LOCAL_ROOT/data/streamline.db" "$LOCAL_ROOT/data/streamline.db-wal" "$LOCAL_ROOT/data/streamline.db-shm"
 run mv "$STAGING/streamline.db" "$LOCAL_ROOT/data/streamline.db"
 run mv "$STAGING/overrides.json" "$LOCAL_ROOT/data/overrides.json"
+# A fresh STREAMLINE_HOME has no recommender/ folder yet.
+run mkdir -p "$LOCAL_ROOT/recommender"
 run mv "$STAGING/cache" "$LOCAL_ROOT/recommender/cache"
 run rmdir "$STAGING"
 

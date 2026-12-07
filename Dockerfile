@@ -40,4 +40,6 @@ HEALTHCHECK --interval=60s --timeout=5s --start-period=30s \
     CMD python -c "import urllib.request, sys; urllib.request.urlopen('http://127.0.0.1:5051/healthz', timeout=4)" || exit 1
 
 # One worker: background jobs and their status live in the web process.
-CMD ["gunicorn", "--workers", "1", "--bind", "0.0.0.0:5051", "--timeout", "120", "recommender.web:app"]
+# Load config first: an unusable app folder then stops the container with its
+# message, instead of gunicorn restarting the failing worker forever.
+CMD ["sh", "-c", "python -c 'import config' && exec gunicorn --workers 1 --bind 0.0.0.0:5051 --timeout 120 recommender.web:app"]
