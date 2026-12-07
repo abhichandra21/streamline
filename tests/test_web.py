@@ -1273,7 +1273,7 @@ class TestSettingsExports:
 
     def _post(self, client, rows, **fields):
         # The saved paths, not the owner's config.local.yaml, so a fresh checkout behaves the same.
-        saved = {row["provider"]: [str(web._REPO_ROOT / path) for path in row["paths"]] for row in rows}
+        saved = {row["provider"]: [str(web._APP_HOME / path) for path in row["paths"]] for row in rows}
         with patch("recommender.web._settings_exports", return_value=rows), \
                 patch("config.PLATFORM_PATHS", saved), \
                 patch("recommender.web._load_config_yaml", return_value={}), \
@@ -1296,7 +1296,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_an_unchanged_missing_export_does_not_block_other_settings(self, client, monkeypatch):
-        monkeypatch.setitem(web.config.PLATFORM_PATHS, "prime", [str(web._REPO_ROOT / "data/gone.zip")])
+        monkeypatch.setitem(web.config.PLATFORM_PATHS, "prime", [str(web._APP_HOME / "data/gone.zip")])
         prime = {"provider": "prime", "label": "Prime Video", "paths": ["data/gone.zip"],
                  "missing": ["data/gone.zip"], "event_count": 0}
         resp, save = self._post(client, [prime], export_prime="data/gone.zip", wizard_max_questions="6")
@@ -1305,7 +1305,7 @@ class TestSettingsExports:
         assert "prime" not in save.call_args.args[0].get("platform_paths", {})
 
     def test_an_export_outside_the_data_folder_is_refused(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         (tmp_path / "data").mkdir()
         resp, save = self._post(client, [self.HBO], export_hbo="data/../config.local.yaml\n/etc/passwd")
 
@@ -1313,7 +1313,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_a_new_export_path_is_saved_and_asks_for_a_data_refresh(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         (tmp_path / "data" / "max-export").mkdir(parents=True)
         resp, save = self._post(client, [self.HBO], export_hbo="data/max-export\n", disney_profiles="Abhishek, Kids")
 
@@ -1324,7 +1324,7 @@ class TestSettingsExports:
 
     def test_netflix_profiles_are_saved_and_ask_for_a_data_refresh(self, client, tmp_path, monkeypatch):
         import config
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         (tmp_path / "data" / "Max").mkdir(parents=True)
         monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
         # The Max path stays as saved, so only the Netflix field can ask for the refresh.
@@ -1344,7 +1344,8 @@ class TestSettingsExports:
         assert 'value="Ratna, Abhishek"' in page
 
     def test_a_config_local_folder_shows_how_to_fix_it(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_CONFIG_PATH", tmp_path / "config.yaml")
+        import config
+        monkeypatch.setattr(config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.yaml")
         (tmp_path / "config.local.yaml").mkdir()
 
         assert client.get("/settings").status_code == 200
@@ -1353,7 +1354,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_before_the_first_build_saving_exports_asks_for_no_rebuild(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         monkeypatch.setattr(web.config, "WATCH_INDEX_PATH", str(tmp_path / "watch_index.json"))
         (tmp_path / "data" / "max-export").mkdir(parents=True)
         resp, save = self._post(client, [self.HBO], export_hbo="data/max-export\n")

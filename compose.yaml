@@ -1,17 +1,19 @@
-# Run from a checkout of the repo:
+# Run Streamline with the published image; no source checkout needed:
 #
-#   mkdir -p data recommender/cache logs
-#   touch config.local.yaml    # must exist as a file before the first start
+#   mkdir -p config
 #   docker compose up -d       # then open http://localhost:5051 and follow Get started
 #
-# Keys can also go in .env, and setup also runs from the terminal:
+# All app data lives in ./config (database, keys, settings, cache, logs), laid
+# out exactly as in a plain checkout. Keys can also go in .env, and setup also
+# runs from the terminal:
 #   docker compose run --rm streamline ./recommend setup
+# To build the image yourself instead of pulling it:
+#   docker build -t ghcr.io/abhichandra21/streamline .
 # See https://streamline-docs.pages.dev/guides/docker/
 services:
   streamline:
     image: ghcr.io/abhichandra21/streamline:latest
-    build: .
-    # Run as your own user so the bind mounts stay writable: set PUID/PGID in .env (see `id`).
+    # Run as your own user so the bind mount stays writable: set PUID/PGID in .env (see `id`).
     user: "${PUID:-1000}:${PGID:-1000}"
     env_file:
       - path: .env
@@ -19,10 +21,6 @@ services:
     ports:
       - "5051:5051"
     volumes:
-      - ./data:/app/data
-      - ./recommender/cache:/app/recommender/cache
-      - ./logs:/app/logs
-      # config.yaml holds the shipped defaults; the Settings page saves changes to config.local.yaml.
-      - ./config.yaml:/app/config.yaml:ro
-      - ./config.local.yaml:/app/config.local.yaml
+      # The one app-data folder: STREAMLINE_HOME=/config in the image points here.
+      - ./config:/config
     restart: unless-stopped

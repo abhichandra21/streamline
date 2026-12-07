@@ -7,8 +7,8 @@ the AI wrote (taste profile, taste rows, title notes), the watch index and TMDB'
 title details are kept; the rest (posters, providers, IMDb ratings, release
 dates) is fetched again on its own.
 
-Restore: stop the app, unzip a backup into the checkout (every file sits at its
-usual path), start the app.
+Restore: stop the app, unzip a backup into the app folder (the checkout, or
+the STREAMLINE_HOME folder; every file sits at its usual path), start the app.
 """
 import argparse
 import fcntl
@@ -41,11 +41,13 @@ class BackupError(Exception):
 
 def _files_to_save() -> list[tuple[Path, str]]:
     """(path on disk, path inside the zip) for each file that exists, database aside."""
-    root = Path(config.__file__).parent
+    # The app home, so a zip restores into whichever folder the app reads from.
+    root = Path(config.APP_HOME)
     candidates = [
-        (root / "config.local.yaml", "config.local.yaml"),
-        # The owner chose to keep keys in backups, unencrypted (#152).
-        (root / ".env", ".env"),
+        (Path(config.LOCAL_CONFIG_PATH), "config.local.yaml"),
+        # The owner chose to keep keys in backups, unencrypted (#152). From the
+        # checkout, not the app home: that is where the launch scripts read .env.
+        (Path(config._ROOT) / ".env", ".env"),
         (Path(config.KEYS_PATH), "data/keys.env"),
         (Path(config.OVERRIDES_PATH), "data/overrides.json"),
         (Path(config.MANUAL_TV_PATH), "data/manual/tv.csv"),

@@ -23,7 +23,10 @@ def state(tmp_path, monkeypatch):
     (data / "keys.env").write_text("TMDB_API_KEY=abc\n")
     (tmp_path / ".env").write_text("TMDB_API_KEY=placeholder\n")
     (data / "overrides.json").write_text("{}")
-    monkeypatch.setattr(backup.config, "__file__", str(tmp_path / "config.py"))
+    monkeypatch.setattr(backup.config, "APP_HOME", tmp_path)
+    # Without these the backup would read the real checkout's config.local.yaml and .env.
+    monkeypatch.setattr(backup.config, "_ROOT", tmp_path)
+    monkeypatch.setattr(backup.config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.yaml")
     monkeypatch.setattr(backup.config, "EVENT_DB_PATH", str(db))
     monkeypatch.setattr(backup.config, "KEYS_PATH", data / "keys.env")
     monkeypatch.setattr(backup.config, "OVERRIDES_PATH", str(data / "overrides.json"))
@@ -63,10 +66,26 @@ def test_backup_holds_everything_needed_to_restore(state):
             ".env", "config.local.yaml", "data/keys.env", "data/overrides.json", "data/streamline.db",
             "recommender/cache/enrichments/tv/1.txt", "recommender/cache/taste_profile.txt",
             "recommender/cache/tmdb/tv/1.json"]
+        # The zipped settings are the fixture's file, not whatever the checkout holds.
+        assert zf.read("config.local.yaml").decode() == "provider: anthropic\n"
         zf.extract("data/streamline.db", state / "restored")
     conn = sqlite3.connect(state / "restored" / "data" / "streamline.db")
     assert conn.execute("SELECT title, rating FROM title_ratings").fetchall() == [("Veep", "more")]
     conn.close()
+
+
+def test_env_is_backed_up_from_the_checkout_when_a_home_is_selected(state, monkeypatch):
+    """The launch scripts read .env next to the recommend scripts, not the app home."""
+    checkout = state / "checkout"
+    checkout.mkdir()
+    (checkout / ".env").write_text("TMDB_API_KEY=from-checkout\n")
+    monkeypatch.setattr(backup.config, "_ROOT", checkout)
+    monkeypatch.setattr(backup.config, "APP_HOME", state / "home")
+
+    status = backup.make_backup(_at(0))
+
+    with zipfile.ZipFile(backup.BACKUP_DIR / status["file"]) as zf:
+        assert zf.read(".env").decode() == "TMDB_API_KEY=from-checkout\n"
 
 
 def test_backup_keeps_only_the_newest(state, monkeypatch):

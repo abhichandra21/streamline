@@ -57,7 +57,7 @@ Then, in **Settings > Backups**, enter the remote name and a folder, like `gdriv
 
 ### With Docker
 
-The image includes rclone and keeps its settings in `data/rclone.conf`, inside the data mount. Set it up with:
+The image includes rclone and keeps its settings in `data/rclone.conf`, inside the app data folder. Set it up with:
 
 ```bash
 docker compose run --rm streamline rclone config
@@ -77,12 +77,14 @@ It is handy in your own cron job if the web app is not always running.
 ## Restoring
 
 1. Stop Streamline (`./recommend-web stop`, `sudo systemctl stop streamline-web`, or `docker compose down`).
-2. Delete the database's side files if they are there, then unzip the backup into the Streamline folder. Every file goes back to its usual place:
+2. Delete the database's side files if they are there, then unzip the backup into the app data folder: the checkout for a checkout install, the `config/` folder next to `compose.yaml` for Docker, or your `STREAMLINE_HOME` folder. Backups live in `data/backups/` inside it, and every file goes back to its usual place:
 
    ```bash
-   cd ~/streamline
+   cd ~/streamline    # the checkout; for Docker, the config/ folder next to compose.yaml
    rm -f data/streamline.db-wal data/streamline.db-shm
    unzip -o data/backups/streamline-backup-20261019-030000.zip
    ```
+
+   `.env` belongs next to the `recommend` scripts (the checkout); Docker users keep it next to `compose.yaml`.
 
 3. Start Streamline again.

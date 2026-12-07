@@ -9,12 +9,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Load environment the same way recommend-web does, so STREAMLINE_HOME is seen.
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    set -a; source "$SCRIPT_DIR/.env"; set +a
+fi
+
+# Ask config.py for the app home so this script and the app never disagree;
+# a bad STREAMLINE_HOME fails here, before anything runs.
+if ! LOCAL_ROOT="$(cd "$SCRIPT_DIR" && "$SCRIPT_DIR/.venv/bin/python3" -c "import config; print(config.APP_HOME)" 2>&1)"; then
+    echo "$LOCAL_ROOT" >&2
+    exit 1
+fi
+
 HOST="${STREAMLINE_MIRROR_HOST:-abhishek@192.168.1.101}"
 REMOTE_ROOT="${STREAMLINE_MIRROR_REMOTE_ROOT:-~/streamline}"
 REMOTE_TMP="/tmp/streamline.db.mirror"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-STAGING="data/mirror-staging-$STAMP"
-BACKUP="data/mirror-backups/$STAMP"
+STAGING="$LOCAL_ROOT/data/mirror-staging-$STAMP"
+BACKUP="$LOCAL_ROOT/data/mirror-backups/$STAMP"
 
 DRY_RUN=0
 case "${1:-}" in
@@ -28,7 +40,7 @@ run() {
     [ "$DRY_RUN" -eq 1 ] || "$@"
 }
 
-echo "Mirroring $HOST:$REMOTE_ROOT -> $SCRIPT_DIR"
+echo "Mirroring $HOST:$REMOTE_ROOT -> $LOCAL_ROOT"
 [ "$DRY_RUN" -eq 1 ] && echo "(dry run: nothing will change)"
 
 # Refuse before touching anything if the server has no database.
@@ -48,17 +60,17 @@ run rsync -a "$HOST:${REMOTE_ROOT#\~/}/recommender/cache/" "$STAGING/cache/"
 
 echo "Backing up local to $BACKUP"
 run mkdir -p "$BACKUP"
-if [ -f data/streamline.db ]; then
-    run sqlite3 data/streamline.db ".backup $BACKUP/streamline.db"
+if [ -f "$LOCAL_ROOT/data/streamline.db" ]; then
+    run sqlite3 "$LOCAL_ROOT/data/streamline.db" ".backup $BACKUP/streamline.db"
 fi
-[ -f data/overrides.json ] && run cp data/overrides.json "$BACKUP/overrides.json"
-[ -d recommender/cache ] && run mv recommender/cache "$BACKUP/cache"
+[ -f "$LOCAL_ROOT/data/overrides.json" ] && run cp "$LOCAL_ROOT/data/overrides.json" "$BACKUP/overrides.json"
+[ -d "$LOCAL_ROOT/recommender/cache" ] && run mv "$LOCAL_ROOT/recommender/cache" "$BACKUP/cache"
 
 echo "Swapping in the server's state"
-run rm -f data/streamline.db data/streamline.db-wal data/streamline.db-shm
-run mv "$STAGING/streamline.db" data/streamline.db
-run mv "$STAGING/overrides.json" data/overrides.json
-run mv "$STAGING/cache" recommender/cache
+run rm -f "$LOCAL_ROOT/data/streamline.db" "$LOCAL_ROOT/data/streamline.db-wal" "$LOCAL_ROOT/data/streamline.db-shm"
+run mv "$STAGING/streamline.db" "$LOCAL_ROOT/data/streamline.db"
+run mv "$STAGING/overrides.json" "$LOCAL_ROOT/data/overrides.json"
+run mv "$STAGING/cache" "$LOCAL_ROOT/recommender/cache"
 run rmdir "$STAGING"
 
 echo "Done. Backups in $BACKUP"

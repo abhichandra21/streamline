@@ -7,18 +7,6 @@ Check which version is running first.
 It's at the bottom of every page, and `/healthz` returns it as `version`.
 After `docker compose pull` and `docker compose up -d`, the version should change.
 
-## Settings can't save: "config.local.yaml is a folder"
-
-Docker made a folder because `config.local.yaml` didn't exist when the container first started.
-Stop the container, delete the folder, create the file, and start again:
-
-```bash
-docker compose down
-rm -r config.local.yaml
-touch config.local.yaml
-docker compose up -d
-```
-
 ## The container shows as unhealthy
 
 Before the first build, `/healthz` answers `not ready` and `docker compose ps` shows the container as unhealthy.
@@ -27,13 +15,13 @@ Open the app, follow Get started on the Settings page, and it turns healthy once
 
 ## "Export not found on the server"
 
-Export paths are read from inside the container, relative to the checkout folder, and must be inside `data/`.
-Put the export under `data/` on the host (for example `data/netflix.zip`), then enter `data/netflix.zip` in Settings.
+Export paths are read from inside the app, relative to its data folder, and must be inside `data/`.
+With Docker that folder is `config/` next to `compose.yaml`: put the export under `config/data/` on the host (for example `config/data/netflix.zip`), then enter `data/netflix.zip` in Settings.
 Run **Check exports** on the Settings page to see what each export holds without saving anything.
 
 ## "Permission denied" in the logs
 
-The container can't write to `data/`, `recommender/cache/`, `logs/` or `config.local.yaml`.
+The container writes only to the `config/` folder.
 On Linux, run the container as your own user by adding your IDs to `.env` (run `id` to see them):
 
 ```bash
@@ -42,7 +30,7 @@ PGID=1001
 ```
 
 Then `docker compose up -d` again.
-Alternatively, give the files to user 1000: `sudo chown -R 1000:1000 data recommender/cache logs config.local.yaml`.
+Alternatively, give the folder to user 1000: `sudo chown -R 1000:1000 config`.
 
 ## Missing keys
 

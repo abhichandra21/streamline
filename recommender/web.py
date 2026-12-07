@@ -821,7 +821,8 @@ def _app_version() -> str:
     if not version:
         try:
             version = subprocess.run(
-                ["git", "describe", "--tags", "--always"], cwd=_REPO_ROOT,
+                # The git checkout holding the code, which is not the app home.
+                ["git", "describe", "--tags", "--always"], cwd=Path(config.__file__).parent,
                 capture_output=True, text=True, timeout=5, check=True,
             ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
@@ -3254,7 +3255,8 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _local_config_path() -> Path:
-    return _CONFIG_PATH.with_name("config.local.yaml")
+    # Under the app home (STREAMLINE_HOME), not next to the shipped config.yaml.
+    return Path(config.LOCAL_CONFIG_PATH)
 
 
 def _load_config_yaml() -> dict:
@@ -3370,12 +3372,13 @@ _WATCH_EXPORTS = (
     ("netflix", "Netflix"), ("prime", "Prime Video"), ("apple_tv", "Apple TV"),
     ("disney", "Disney+"), ("hbo", "Max (HBO)"),
 )
-_REPO_ROOT = Path(config.__file__).parent
+# The checkout by default, or the STREAMLINE_HOME folder when one is selected.
+_APP_HOME = Path(config.APP_HOME)
 
 
-def _repo_relative(path: str) -> str:
+def _app_relative(path: str) -> str:
     try:
-        return str(Path(path).relative_to(_REPO_ROOT))
+        return str(Path(path).relative_to(_APP_HOME))
     except ValueError:
         return path
 
@@ -3388,8 +3391,8 @@ def _settings_exports() -> list[dict]:
         paths = config.PLATFORM_PATHS.get(provider) or []
         rows.append({
             "provider": provider, "label": label,
-            "paths": [_repo_relative(path) for path in paths],
-            "missing": [_repo_relative(path) for path in paths if not Path(path).exists()],
+            "paths": [_app_relative(path) for path in paths],
+            "missing": [_app_relative(path) for path in paths if not Path(path).exists()],
             "event_count": counts.get(provider, {}).get("event_count", 0),
         })
     return rows
@@ -3401,14 +3404,14 @@ def _parse_exports(form, exports: list[dict]) -> dict[str, list[str] | None]:
     Refuses an export path outside data/ or that does not exist, and turning
     off a provider whose events are saved: the next rebuild would delete them.
     """
-    data_dir = os.path.join(os.path.realpath(_REPO_ROOT), "data")
+    data_dir = os.path.join(os.path.realpath(_APP_HOME), "data")
     platform_paths = {}
     for row in exports:
         raw = form.get(f"export_{row['provider']}")
         if raw is None:
             continue
         paths = [line.strip() for line in raw.splitlines() if line.strip()]
-        if [str(_REPO_ROOT / path) for path in paths] == (config.PLATFORM_PATHS.get(row["provider"]) or []):
+        if [str(_APP_HOME / path) for path in paths] == (config.PLATFORM_PATHS.get(row["provider"]) or []):
             # Unchanged: a path that has gone missing must not block other settings.
             continue
         if not paths and row["event_count"]:
@@ -3763,7 +3766,7 @@ def settings_save() -> str:
     if export_paths:
         platform_paths = cfg.setdefault("platform_paths", {})
         exports_changed = any(
-            [str(_REPO_ROOT / path) for path in paths or []] != (config.PLATFORM_PATHS.get(provider) or [])
+            [str(_APP_HOME / path) for path in paths or []] != (config.PLATFORM_PATHS.get(provider) or [])
             for provider, paths in export_paths.items()
         )
         # One path stays a plain string, as people write it by hand.
