@@ -62,7 +62,7 @@ python3 -m pytest tests/test_query_engine.py -v
 # Read-only JSON + iCal for Home Assistant: /api/summary, /api/on-deck,
 # /api/watchlist, /api/coming-soon.ics (see docs/home-assistant.md)
 
-# Docker: same commands inside the container; data, cache, logs and both config files are bind mounts
+# Docker: same commands inside the container; all app data is one bind mount (/config, STREAMLINE_HOME)
 docker compose run --rm streamline ./recommend setup
 docker compose up -d                           # image: ghcr.io/abhichandra21/streamline
 
@@ -127,11 +127,11 @@ Two-phase LLM pipeline. LLM calls use roles ("fast" for enrichment, "reason" for
 - `UsageStats` — accumulated token counts and cost per query
 
 ### Cache Layout
-All under `recommender/cache/`: `tmdb/`, `enrichments/` (+ identity-keyed index.json), `providers/`, `find/` (Find page: US now-playing ids on a 6h TTL, and `language_<code>.json` IMDb-rated language lists), `tmdb/external_ids/` (TMDB-to-IMDb ID map), `imdb_ratings.db` (IMDb ratings copy), `releases/` and `tvdb/` (On Deck), `watch_index.json`, `taste_profile.txt` (+ timestamped backups), `taste_profile_structured.json`, `taste_tags.json` / `taste_themes.json` / `taste_placements.json` / `taste_words.json` (taste rows), `feedback.json` (deprecated). User-managed state (watchlist, ratings, manual archive) and query history live in the same SQLite database as imported watch events (`data/streamline.db`). A pre-SQLite `query_history.json` is imported once and kept as `query_history.json.migrated`.
+All under the cache root (`recommender/cache/` in a checkout, `$STREAMLINE_HOME/recommender/cache/` when one is selected; same for `data/` and `logs/`): `tmdb/`, `enrichments/` (+ identity-keyed index.json), `providers/`, `find/` (Find page: US now-playing ids on a 6h TTL, and `language_<code>.json` IMDb-rated language lists), `tmdb/external_ids/` (TMDB-to-IMDb ID map), `imdb_ratings.db` (IMDb ratings copy), `releases/` and `tvdb/` (On Deck), `watch_index.json`, `taste_profile.txt` (+ timestamped backups), `taste_profile_structured.json`, `taste_tags.json` / `taste_themes.json` / `taste_placements.json` / `taste_words.json` (taste rows), `feedback.json` (deprecated). User-managed state (watchlist, ratings, manual archive) and query history live in the same SQLite database as imported watch events (`data/streamline.db`). A pre-SQLite `query_history.json` is imported once and kept as `query_history.json.migrated`.
 
 ## Configuration
 
-- **Environment variables** — secrets: `TMDB_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, for Plex `PLEX_WEBHOOK_TOKEN`, `PLEX_URL`, `PLEX_TOKEN`, and `TVDB_API_KEY` for On Deck air times
+- **Environment variables** — secrets: `TMDB_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, for Plex `PLEX_WEBHOOK_TOKEN`, `PLEX_URL`, `PLEX_TOKEN`, and `TVDB_API_KEY` for On Deck air times. `STREAMLINE_HOME` selects one folder for all app data (database, keys, `config.local.yaml`, caches, logs, in the checkout's relative layout); unset keeps the checkout layout, an unusable folder stops the app with a clear message, and the Docker image sets it to `/config`
 - **`.env`** — optional local convenience for setting those variables
 - **`data/keys.env`** — the same keys saved from the Settings page Keys section (`config.SETTINGS_KEY_NAMES`); a value there wins over the environment. Written mode 0600, never sent back to the browser
 - **`config.yaml`** — all settings in sections:

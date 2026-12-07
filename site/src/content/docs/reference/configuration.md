@@ -11,6 +11,8 @@ Settings live in a few places:
 - **`config.yaml`** — the shipped defaults, tracked in git
 - **`config.local.yaml`** — your overrides, loaded after `config.yaml` and gitignored: watch-history paths and everything else saved from the Settings page
 
+By default all of these live in the checkout folder. Setting `STREAMLINE_HOME` moves all app data — the database, keys, `config.local.yaml`, caches and logs — into one folder of your choosing, laid out exactly as in a checkout. The Docker image sets it to `/config` ([Docker](/guides/docker/)).
+
 ## LLM providers
 
 ```yaml
@@ -115,3 +117,4 @@ All shared settings in `config.yaml`:
 | `STREAMLINE_PASSWORD` | Optional password for the web UI |
 | `STREAMLINE_API_TOKEN` | Optional bearer token for `GET /api/*` |
 | `STREAMLINE_PORT`, `STREAMLINE_HOST` | Where the web UI listens (default port `5051`) |
+| `STREAMLINE_HOME` | Optional. One folder for all app data (database, keys, `config.local.yaml`, caches, logs). Unset keeps the checkout layout; an unusable folder stops the app with a clear message |

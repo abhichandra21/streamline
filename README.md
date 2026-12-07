@@ -79,12 +79,12 @@ It reads your real history from Netflix, Prime Video, Apple TV, Disney+, Max, an
 
 ## Quick start
 
-With Docker:
+With Docker (no source checkout needed):
 
 ```bash
-git clone https://github.com/abhichandra21/streamline.git && cd streamline
-mkdir -p data recommender/cache logs
-touch config.local.yaml                             # Settings saves your changes here
+mkdir -p ~/streamline && cd ~/streamline
+curl -fsSLO https://raw.githubusercontent.com/abhichandra21/streamline/master/compose.yaml
+mkdir -p config                                     # all app data lives here
 docker compose up -d                                # open http://localhost:5051
 ```
 
