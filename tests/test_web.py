@@ -1750,6 +1750,104 @@ class TestWatchlistRedirectFallback:
             assert resp.status_code == 200, bad
 
 
+class TestManualWatchlistAdd:
+    @pytest.fixture(autouse=True)
+    def configure_watchlist(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web.config, "EVENT_DB_PATH", str(tmp_path / "watchlist.db"))
+        monkeypatch.setattr(web.config, "FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+        monkeypatch.setattr(web.config, "CACHE_DIR", str(tmp_path / "tmdb"))
+        monkeypatch.setattr(web.config, "TMDB_API_KEY", "test-tmdb-key")
+        monkeypatch.setattr(web, "_user_store_ready", False)
+        monkeypatch.setattr(web, "_ensure_imdb_refresh", lambda: None)
+
+    @pytest.fixture
+    def fake_tmdb(self, monkeypatch):
+        """TMDB answers for two films called Sabrina; TV search finds nothing."""
+        films = {
+            11: {"id": 11, "title": "Sabrina", "release_date": "1954-09-03", "poster_path": "/old.jpg"},
+            22: {"id": 22, "title": "Sabrina", "release_date": "1995-12-15", "poster_path": "/new.jpg"},
+        }
+        searches = []
+
+        def tmdb_get(self, endpoint, params=None):
+            if endpoint.startswith("search/"):
+                searches.append(endpoint)
+                return {"results": list(films.values()) if endpoint == "search/movie" else []}
+            if endpoint.endswith("/watch/providers"):
+                return {"results": {}}
+            if endpoint.startswith("movie/"):
+                return films[int(endpoint.split("/")[1])]
+            raise AssertionError(endpoint)
+
+        monkeypatch.setattr(web.TmdbClient, "_get", tmdb_get)
+        tmdb = web.TmdbClient(web.config.TMDB_API_KEY, web.config.CACHE_DIR)
+        monkeypatch.setattr(web, "_get_context", lambda: MagicMock(tmdb_client=tmdb))
+        return searches
+
+    def _resolve(self, client, title="Sabrina", content_type="movie"):
+        return client.post("/watchlist/resolve", data=_csrf_form(title=title, content_type=content_type))
+
+    def _confirm(self, client, **fields):
+        data = {"title": "Sabrina", "content_type": "movie", "resolution": "add", "tmdb_id": "22", **fields}
+        return client.post("/watchlist/confirm", data=_csrf_form(**data))
+
+    def test_add_title_uses_the_archive_picker_and_saves_to_the_watchlist(self, client, fake_tmdb):
+        empty = client.get("/watchlist").get_data(as_text=True)
+        assert "Nothing saved yet" in empty
+        assert "+ Add Title" in empty
+        assert 'hx-post="/watchlist/resolve"' in empty
+        assert fake_tmdb == []
+
+        picker = self._resolve(client).get_data(as_text=True)
+        assert sorted(fake_tmdb) == ["search/movie", "search/tv"]
+        assert "(1954)" in picker and "(1995)" in picker
+        assert "https://image.tmdb.org/t/p/w185/new.jpg" in picker
+        assert 'hx-post="/watchlist/confirm"' in picker
+        assert "/archive/" not in picker
+        assert web.user_store.list_saved_titles(web.config.EVENT_DB_PATH) == []
+
+        saved = self._confirm(client)
+        assert saved.status_code == 200
+        assert saved.headers["HX-Refresh"] == "true"
+        page = client.get("/watchlist").get_data(as_text=True)
+        assert "https://www.themoviedb.org/movie/22" in page
+        assert "Not on your services" in page
+        assert client.get("/watchlist/export").get_data(as_text=True).count("Sabrina,movie,22,") == 1
+
+        again = self._resolve(client).get_data(as_text=True)
+        assert again.count("Already on your watchlist") == 1
+        assert again.count('name="resolution" value="add"') == 1
+        assert 'value="mark_watched"' not in again
+
+        self._confirm(client, tmdb_id="11")
+        items = web.user_store.list_saved_titles(web.config.EVENT_DB_PATH, status="watchlist")
+        assert sorted(item["tmdb_id"] for item in items) == [11, 22]
+        assert web.user_store.list_manual_archive(web.config.EVENT_DB_PATH) == []
+
+    def test_none_of_these_saves_the_typed_title_unmatched(self, client, fake_tmdb):
+        picker = self._resolve(client, title="Home Movie").get_data(as_text=True)
+        assert 'hx-post="/watchlist/confirm" hx-target="#archive-modal" hx-swap="innerHTML" class="unmatched-form"' in picker
+        assert 'hx-post="/watchlist/resolve" hx-target="#archive-modal" hx-swap="innerHTML" class="retry-form"' in picker
+
+        resp = self._confirm(client, title="Home Movie", resolution="unmatched", tmdb_id="")
+        assert resp.headers["HX-Refresh"] == "true"
+        items = web.user_store.list_saved_titles(web.config.EVENT_DB_PATH, status="watchlist")
+        assert [(i["title"], i["tmdb_id"]) for i in items] == [("Home Movie", None)]
+
+    def test_missing_title_tmdb_id_or_resolution_is_rejected(self, client):
+        assert self._resolve(client, title="").status_code == 400
+        assert self._confirm(client, title="").status_code == 400
+        assert self._confirm(client, tmdb_id="").status_code == 400
+        assert self._confirm(client, resolution="bogus").status_code == 400
+
+    def test_archive_picker_still_saves_to_the_archive(self, client, fake_tmdb):
+        picker = client.post("/archive/resolve", data=_csrf_form(title="Sabrina", content_type="movie"))
+        html = picker.get_data(as_text=True)
+        assert 'hx-post="/archive/confirm"' in html
+        assert 'hx-post="/archive/resolve"' in html
+        assert "/watchlist/" not in html
+
+
 class TestArchiveRoutes:
 
     def test_add_to_archive(self, client, tmp_path, monkeypatch):

@@ -2901,6 +2901,17 @@ def classics_seen() -> str:
 
 @app.route("/archive/resolve", methods=["POST"])
 def archive_resolve() -> str:
+    return _resolve_title("archive")
+
+
+@app.route("/watchlist/resolve", methods=["POST"])
+def watchlist_resolve() -> str:
+    """Add title on the Watchlist: the Archive's TMDB match picker, saving to the Watchlist."""
+    return _resolve_title("watchlist")
+
+
+def _resolve_title(target: str) -> str:
+    """Render the TMDB match picker for a typed title; `target` is "archive" or "watchlist"."""
     title = (request.form.get("title") or "").strip()
     ct = request.form.get("content_type", "tv")
     if not title:
@@ -2909,7 +2920,7 @@ def archive_resolve() -> str:
 
     if not config.TMDB_API_KEY:
         return render_template(
-            "_archive_disambiguate.html", title=title, content_type=ct,
+            "_archive_disambiguate.html", title=title, content_type=ct, target=target,
             api_key_missing=True, both_failed=False,
             hinted_type_failed=False, alternate_type_failed=False, candidates=[],
         )
@@ -2953,7 +2964,7 @@ def archive_resolve() -> str:
         })
 
     return render_template(
-        "_archive_disambiguate.html", title=title, content_type=ct,
+        "_archive_disambiguate.html", title=title, content_type=ct, target=target,
         api_key_missing=False,
         both_failed=result.hinted_type_failed and result.alternate_type_failed,
         hinted_type_failed=result.hinted_type_failed,
@@ -2978,19 +2989,7 @@ def archive_confirm() -> str:
     elif resolution in ("add", "mark_watched"):
         if tmdb_id is None:
             return "Missing tmdb_id", 400
-        final_title = title
-        if config.TMDB_API_KEY:
-            from recommender.tmdb_client import TmdbClient
-            tmdb = TmdbClient(api_key=config.TMDB_API_KEY, cache_dir=config.CACHE_DIR)
-            data = tmdb._load_cache(ct, tmdb_id)
-            if not data:
-                try:
-                    data = tmdb._fetch_details(tmdb_id, ct)
-                    tmdb._save_cache(ct, tmdb_id, data)
-                except Exception:
-                    data = None
-            if data:
-                final_title = data.get("name") or data.get("title") or title
+        final_title = _tmdb_canonical_title(title, ct, tmdb_id)
         if resolution == "mark_watched":
             user_store.mark_watched_from_watchlist(config.EVENT_DB_PATH, final_title, ct, tmdb_id=tmdb_id)
         else:
@@ -3002,6 +3001,51 @@ def archive_confirm() -> str:
     uid = f"aa-{hash(final_title) & 0xFFFFFF:06x}"
     return render_template("_rating_prompt.html", title=final_title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
+
+
+@app.route("/watchlist/confirm", methods=["POST"])
+def watchlist_confirm() -> Response | tuple[str, int]:
+    """Save the match picked in the Watchlist's Add title picker, then reload the Watchlist."""
+    resolution = request.form.get("resolution")
+    title = (request.form.get("title") or "").strip()
+    ct = request.form.get("content_type", "tv")
+    tmdb_id = request.form.get("tmdb_id", type=int)
+    if not title:
+        return "Missing title", 400
+    _ensure_user_store_once()
+
+    if resolution == "unmatched":
+        tmdb_id = None
+        final_title = title
+    elif resolution == "add":
+        if tmdb_id is None:
+            return "Missing tmdb_id", 400
+        final_title = _tmdb_canonical_title(title, ct, tmdb_id)
+    else:
+        return "Invalid resolution", 400
+
+    user_store.save_title(config.EVENT_DB_PATH, final_title, ct, tmdb_id=tmdb_id)
+    resp = Response("")
+    resp.headers["HX-Refresh"] = "true"
+    return resp
+
+
+def _tmdb_canonical_title(title: str, ct: str, tmdb_id: int) -> str:
+    """TMDB's own name for the picked match, caching its details so the poster shows at once."""
+    if not config.TMDB_API_KEY:
+        return title
+    from recommender.tmdb_client import TmdbClient
+    tmdb = TmdbClient(api_key=config.TMDB_API_KEY, cache_dir=config.CACHE_DIR)
+    data = tmdb._load_cache(ct, tmdb_id)
+    if not data:
+        try:
+            data = tmdb._fetch_details(tmdb_id, ct)
+            tmdb._save_cache(ct, tmdb_id, data)
+        except Exception:
+            data = None
+    if data:
+        return data.get("name") or data.get("title") or title
+    return title
 
 
 @app.route("/archive/rate", methods=["POST"])

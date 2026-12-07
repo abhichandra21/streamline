@@ -6,6 +6,7 @@ description: Keep titles for later, and go back to past searches.
 ## Watchlist
 
 **Save** a title from any page and it goes to the **Watchlist**.
+**Add title** on the Watchlist adds a show or film by hand. If the name matches more than one title, you pick the right one, the same way as **Add watched** in the Archive.
 
 ![Watchlist with five saved titles](../../../assets/screenshots/watchlist.jpg)
 
