@@ -47,6 +47,24 @@ def test_enrich_fallback_on_api_error(tmp_path):
     assert "Crime" in result or "mystery" in result
 
 
+
+def test_enrich_does_not_wait_and_retry_errors_marked_final(tmp_path, monkeypatch):
+    """tollfree's 429 usage cutoff says not to retry; waiting 65 s three times only delays the fallback."""
+    from recommender.llm import LLMNoRetryError
+
+    sleeps = []
+    monkeypatch.setattr("recommender.enricher.time.sleep", sleeps.append)
+    meta = make_meta("Broadchurch", genres=["Crime", "Drama"])
+    client = make_mock_llm("")
+    client.generate.side_effect = LLMNoRetryError(
+        "LLM call failed and will not be retried (HTTP 429, type=usage_reserve): rate cutoff reached")
+
+    result = enrich(meta, str(tmp_path), client)
+
+    assert client.generate.call_count == 1
+    assert sleeps == []
+    assert "Crime" in result
+
 def test_enrich_unknown_title_uses_slug_cache(tmp_path):
     meta = TmdbMetadata(
         tmdb_id=None, content_type="movie", title="My Unknown Film",

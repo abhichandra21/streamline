@@ -173,7 +173,7 @@ def main() -> None:
     parser.add_argument("--type", choices=["tv", "movie"], default="tv",
                         help="Content type for --add (default: tv)")
     parser.add_argument("--history", action="store_true", help="Show recent query history")
-    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local"],
+    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local", "tollfree"],
                         help="LLM provider (default: from config/env)")
     args = parser.parse_args()
 

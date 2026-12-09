@@ -1,6 +1,7 @@
 """Tests for the web UI contract: jobs, progressive enhancement, settings/rebuild separation."""
 
 import time
+from copy import deepcopy
 from datetime import datetime, timedelta
 from unittest.mock import patch, MagicMock
 
@@ -1579,6 +1580,40 @@ class TestSettingsSaveRebuild:
         assert resp.status_code == 302
         assert "saved=1" in resp.headers["Location"]
         assert "reload_deferred=1" in resp.headers["Location"]
+
+
+class TestSettingsTollfreeProvider:
+    """tollfree must be a choice on the page: with no matching option, saving any
+    setting would submit the first one, Anthropic, and switch to the paid API."""
+
+    TOLLFREE_CFG = {
+        "provider": "tollfree",
+        "models": {"tollfree": {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5",
+                                "base_url": "http://127.0.0.1:8096/v1"}},
+    }
+
+    def test_settings_page_shows_tollfree_selected(self, client):
+        with patch("recommender.web._load_config_yaml", return_value=deepcopy(self.TOLLFREE_CFG)):
+            page = client.get("/settings").data.decode()
+
+        assert '<option value="tollfree" selected>' in page
+        assert 'name="tollfree_fast" value="claude/haiku-5-5"' in page
+        assert 'placeholder="TOLLFREE_API_KEY"' in page
+
+    @patch("recommender.web._reload_app_config", return_value=True)
+    @patch("recommender.web._save_config_yaml")
+    def test_saving_with_tollfree_keeps_it_and_its_models(self, mock_save, _reload, client):
+        with patch("recommender.web._load_config_yaml", return_value=deepcopy(self.TOLLFREE_CFG)):
+            resp = client.post("/settings", data=_csrf_form(
+                provider="tollfree", tollfree_fast="claude/haiku-5-5", tollfree_reason="claude/sonnet-5-5",
+                weight_completion="0.5", weight_rewatch="0.3", weight_recency="0.2",
+                log_level="WARNING", manual_timestamp_mode="now",
+            ))
+
+        assert resp.status_code == 302
+        saved = mock_save.call_args[0][0]
+        assert saved["provider"] == "tollfree"
+        assert saved["models"]["tollfree"] == {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5"}
 
 
 # ── Browser rebuild route removed ─────────────────────────────────────────────

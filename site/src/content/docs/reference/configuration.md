@@ -17,7 +17,7 @@ By default all of these live in the checkout folder. Setting `STREAMLINE_HOME` m
 
 ```yaml
 # config.yaml
-provider: anthropic                    # or "gemini", "openai", or "local"
+provider: anthropic                    # or "gemini", "openai", "local", or "tollfree"
 
 models:
   anthropic:
@@ -34,9 +34,25 @@ models:
     reason: gpt-oss:120b
     base_url: http://localhost:11434/v1
     timeout_scale: 5                   # local inference is slower; scales llm.timeout_*
+  tollfree:
+    fast: claude/haiku-5-5             # keep both roles on claude/ models
+    reason: claude/sonnet-5-5
+    base_url: http://127.0.0.1:8096/v1
+    timeout_scale: 3                   # queue wait counts against each timeout
 ```
 
 Switch providers by changing `provider:` in config or per-query with `--provider gemini`.
+
+### tollfree
+
+[tollfree](https://github.com/abhichandra21/tollfree) is a local service that answers through Claude and ChatGPT subscriptions instead of paid API keys.
+Set `provider: tollfree` to use it and `provider: anthropic` to go back to the paid API.
+That setting is the only switch: when tollfree fails, the search or rebuild fails with tollfree's error, and Streamline never moves to a paid API on its own.
+
+- Keep both roles on `claude/` models. Only Claude enforces `max_tokens`, so only Claude reports a cut-off reply; `codex/` models ignore the limit.
+- Leave `thinking` unset. It multiplies `max_tokens` (floor 8000), and tollfree would pass that on to Claude as the real limit.
+- tollfree runs one call per provider at a time, and a call that waits more than 60 seconds in its queue fails as busy. That wait counts against Streamline's timeouts, which is why `timeout_scale` is 3.
+- Streamline retries only tollfree's `busy` and `upstream_unavailable` errors, up to three tries, waiting the `retry-after` time tollfree sends (at most 60 seconds; longer or missing means 30, then 60). Everything else fails at once, including a call that runs past Streamline's own timeout, since a retry would run the whole generation again on the subscription. A taste profile build stops at the first batch that fails; finished batches are kept, and running the rebuild again resumes from there.
 
 By default, each provider reads its API key from the standard environment variable name:
 
@@ -44,6 +60,7 @@ By default, each provider reads its API key from the standard environment variab
 - Gemini: `GEMINI_API_KEY`
 - OpenAI / compatible: `OPENAI_API_KEY`
 - Local: uses the `openai` client against `models.local.base_url`; no key needed for most self-hosted servers
+- tollfree: `TOLLFREE_API_KEY`, required. Set it in the environment or `.env`; the Settings page does not save it
 
 Only add `models.<provider>.api_key_env` in config when you need a non-standard variable name.
 
@@ -64,7 +81,7 @@ All shared settings in `config.yaml`:
 ### LLM
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `provider` | anthropic | LLM provider ("anthropic", "gemini", "openai", or "local") |
+| `provider` | anthropic | LLM provider ("anthropic", "gemini", "openai", "local", or "tollfree") |
 | `models.*` | (see above) | Model assignments per provider (fast/reason roles) |
 | `llm.timeout_*` | 30-300s | Per-call-type timeouts |
 | `llm.tokens_*` | 200-16000 | Per-call-type max output tokens |
@@ -111,7 +128,7 @@ All shared settings in `config.yaml`:
 | Variable | Purpose |
 |---|---|
 | `TMDB_API_KEY` | Required. TMDB v3 API key |
-| `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` | The key for whichever provider you use |
+| `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `TOLLFREE_API_KEY` | The key for whichever provider you use |
 | `PLEX_WEBHOOK_TOKEN`, `PLEX_URL`, `PLEX_TOKEN` | [Plex](/guides/plex/) |
 | `TVDB_API_KEY` | Optional. TheTVDB key for [On Deck](/guides/on-deck/) air times |
 | `STREAMLINE_PASSWORD` | Optional password for the web UI |

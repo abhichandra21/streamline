@@ -1615,7 +1615,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="Only re-download IMDb ratings and rebuild Find's language lists, then exit")
     parser.add_argument("--debug", action="store_true",
                         help="Enable debug logging")
-    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local"],
+    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local", "tollfree"],
                         help="LLM provider (default: from config/env)")
     parser.add_argument("--profile-path", type=str, default=None,
                         help="Write taste profile to this path instead of the default")

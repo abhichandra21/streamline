@@ -174,7 +174,7 @@
       <span class="help-heading">LLM providers</span>
     </summary>
     <div class="help-body">
-      <p>Streamline supports four LLM providers: Anthropic, Gemini, OpenAI, and a local OpenAI-compatible endpoint (for example Ollama). Each uses two model roles:</p>
+      <p>Streamline supports five LLM providers: Anthropic, Gemini, OpenAI, a local OpenAI-compatible endpoint (for example Ollama), and tollfree, a local service that answers through Claude and ChatGPT subscriptions (key in <code>TOLLFREE_API_KEY</code>). Streamline never switches provider on its own: when the chosen one fails, the search fails. Each uses two model roles:</p>
       <ul>
         <li><strong>Fast</strong> — used for enrichment (high volume, simple task). Default: Haiku / Flash.</li>
         <li><strong>Reason</strong> — used for intent parsing, ranking, taste profile (complex reasoning). Default: Sonnet / Pro.</li>
