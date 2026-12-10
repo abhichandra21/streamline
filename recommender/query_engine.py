@@ -31,9 +31,9 @@ PLATFORM_ALIASES: dict[str, str] = {
     "apple tv": "Apple TV Plus",
     "apple tv+": "Apple TV Plus",
     "apple": "Apple TV Plus",
-    "hbo": "Max",
-    "hbo max": "Max",
-    "max": "Max",
+    "hbo": "HBO Max",
+    "hbo max": "HBO Max",
+    "max": "HBO Max",
     "disney": "Disney Plus",
     "disney+": "Disney Plus",
     "disney plus": "Disney Plus",
@@ -58,6 +58,47 @@ PLATFORM_ALIASES: dict[str, str] = {
     "now tv": "Now TV",
     "now": "Now TV",
 }
+
+# Brand grouping for granular TMDB streaming-provider names (consolidates
+# ad-supported tiers, channel resells, and aliases). Used both to match a
+# requested platform and to display providers on cards. Mirrors the
+# client-side canonicalProvider() on the Searches page.
+_PROVIDER_SUFFIXES = (" with ads", " amazon channel", " apple tv channel",
+                      " roku premium channel")
+_PROVIDER_BRANDS = (
+    ("netflix", "Netflix"),
+    ("amazon prime", "Amazon Prime Video"),
+    ("prime video", "Amazon Prime Video"),
+    ("disney", "Disney+"),
+    ("paramount", "Paramount+"),
+    ("britbox", "BritBox"),
+    ("acorn", "Acorn TV"),
+    ("apple tv", "Apple TV+"),
+    ("hulu", "Hulu"),
+    ("peacock", "Peacock"),
+    ("hbo", "HBO Max"),
+)
+
+
+def _canonical_provider(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    for suffix in _PROVIDER_SUFFIXES:
+        if low.endswith(suffix):
+            low = low[: -len(suffix)].strip()
+    # TMDB called HBO Max plain "Max" for a while, and saved provider files
+    # never expire. Matched exactly, since "max" is inside "Cinemax".
+    if low == "max":
+        return "HBO Max"
+    for keyword, label in _PROVIDER_BRANDS:
+        if keyword in low:
+            return label
+    return low.title()
+
+
+def _on_platforms(provider_names: list[str] | None, requested_brands: list[str]) -> bool:
+    """True if any of a title's TMDB provider names is one of the requested brands."""
+    return any(_canonical_provider(n) in requested_brands for n in (provider_names or []))
+
 
 MIN_QUERY_MATCH_SCORE = 0.6
 
@@ -250,7 +291,7 @@ def parse_intent(
         '"the single best" or "one recommendation"; use 5-10 for "a lot" or "many options"\n'
         '- platforms: list of streaming platform names the user wants e.g. ["Netflix"] '
         'from "on Netflix" or "available on Prime" — use exact names like '
-        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "Max", "Disney Plus", '
+        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "HBO Max", "Disney Plus", '
         '"Paramount Plus", "Peacock", "Hulu"; empty list if no platform specified\n'
         f'{context_section}\n'
         f'Query: "{query}"'
@@ -1028,9 +1069,12 @@ def ask(
         # Keep only what is on the requested services before ranking. Ranking
         # first and filtering after let a pool mostly on other services fill
         # every ranked slot, leaving nothing on the service the user asked for.
+        # Compared by brand, since TMDB lists tiers and resells under several
+        # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
         requested_platforms = [
-            PLATFORM_ALIASES.get(p.lower(), p) for p in (intent.platforms or [])
-        ] or [PLATFORM_ALIASES.get(p.lower(), p) for p in config.STREAMING_PLATFORMS]
+            _canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
+            for p in (intent.platforms or config.STREAMING_PLATFORMS)
+        ]
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1038,7 +1082,7 @@ def ask(
                     c.tmdb_id, c.content_type, ctx.watch_region, ctx.providers_cache_dir),
                 candidates)
             on_platform = [c for c, names in zip(candidates, providers)
-                           if any(p in (names or []) for p in requested_platforms)]
+                           if _on_platforms(names, requested_platforms)]
             log.debug("On requested platforms %s: %d of %d candidates",
                       requested_platforms, len(on_platform), len(candidates))
             # The first round keeps the whole pool when nothing is on the
@@ -1103,7 +1147,7 @@ def ask(
                     rec.streaming_providers = providers
                 unfiltered.append(rec)
                 if requested_platforms:
-                    if not any(p in rec.streaming_providers for p in requested_platforms):
+                    if not _on_platforms(rec.streaming_providers, requested_platforms):
                         log.debug("Filtering out %r — not on requested platforms %s", rec.title, requested_platforms)
                         continue
                 annotated.append(rec)
@@ -1120,6 +1164,9 @@ def ask(
             if first_round and not annotated and unfiltered and requested_platforms:
                 log.debug("Platform filter removed all results — returning unfiltered top %d", intent.top_n)
                 annotated = unfiltered[:intent.top_n]
+                # Tell the user these are not on what they asked for.
+                for rec in annotated:
+                    rec.not_on_platforms = list(requested_platforms)
 
             return annotated
 
@@ -1154,6 +1201,12 @@ def ask(
             results = results[:intent.top_n]
         elif not discover_full and not suggested_any:
             break   # both sources are out of titles; another round would find nothing
+
+    # A refill can add a pick that is on the requested service next to
+    # first-round fallback picks; "nothing on X fit" is then false.
+    if any(not r.not_on_platforms for r in results):
+        for r in results:
+            r.not_on_platforms = []
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent
