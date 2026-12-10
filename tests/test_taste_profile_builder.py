@@ -375,3 +375,11 @@ def test_build_tries_a_busy_tollfree_batch_three_times_in_all(monkeypatch):
         build([], {"A": 1.0, "B": 0.5}, {"A": "a", "B": "b"}, client)
 
     assert len(requests) == 3
+
+
+def test_cluster_list_output_limit_comes_from_config(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "TOKENS_PROFILE_CLUSTERS", 1234)
+    client = make_mock_llm_sequence(["1. Hindi (~90 titles)", "## 1. Hindi\ntext"])
+    _merge_profiles(["batch one", "batch two"], client)
+    assert client.generate.call_args_list[0][1]["max_tokens"] == 1234
