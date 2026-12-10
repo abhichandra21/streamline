@@ -4519,3 +4519,23 @@ class TestBackups:
         assert web._start_backup() == "j1"
         assert web._start_backup(force=True) == "j1"
         assert submitted == ["backup"]
+
+
+def test_result_cards_use_the_ranked_titles_own_tmdb_id(monkeypatch):
+    """A result keeps the TMDB title it was ranked as; no title search picks another."""
+    from unittest.mock import MagicMock
+    from recommender import web
+    from recommender.models import Recommendation
+
+    us = MagicMock()
+    us.is_manually_watched.return_value = False
+    monkeypatch.setattr(web, "_load_user_state", lambda: us)
+    ctx = MagicMock()
+    rec = Recommendation(title="Fargo", content_type="movie", score=0.9, vote_average=8.1,
+                         genres=["Crime"], explanation="the film", tmdb_id=275)
+
+    items = web._build_result_items([rec], ctx)
+
+    ctx.tmdb_client.get_metadata.assert_not_called()
+    assert items[0]["tmdb_id"] == 275
+    assert items[0]["tmdb_url"] == "https://www.themoviedb.org/movie/275"

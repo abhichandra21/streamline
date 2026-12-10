@@ -266,14 +266,20 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
     items = []
     us = _load_user_state()
     for r in results:
-        meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
-        poster = _get_poster_url(meta.tmdb_id, r.content_type) if meta else None
+        # A ranked pick carries its own TMDB ID; searching by title could land
+        # on another title with the same name. Picks without one (title
+        # verdicts, "why not") still fall back to the title search.
+        tmdb_id_val = getattr(r, "tmdb_id", None)
+        if not tmdb_id_val:
+            meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
+            tmdb_id_val = meta.tmdb_id if meta else None
+        poster = _get_poster_url(tmdb_id_val, r.content_type) if tmdb_id_val else None
         tmdb_url = ""
         imdb_url = ""
-        if meta:
+        if tmdb_id_val:
             tmdb_type = "tv" if r.content_type == "tv" else "movie"
-            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{meta.tmdb_id}"
-            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{meta.tmdb_id}.json"
+            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{tmdb_id_val}"
+            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{tmdb_id_val}.json"
             if cache_path.exists():
                 raw = json.loads(cache_path.read_text())
                 imdb_id = raw.get("imdb_id")
@@ -282,7 +288,6 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             if not imdb_url:
                 from urllib.parse import quote
                 imdb_url = f"https://www.imdb.com/find/?q={quote(r.title)}"
-        tmdb_id_val = meta.tmdb_id if meta else None
         state = _title_state(r.title, r.content_type, us, tmdb_id_val)
         items.append({
             "title": r.title,
