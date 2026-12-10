@@ -1653,6 +1653,53 @@ def test_off_platform_fallback_survives_when_no_on_platform_pick_fits():
         results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
 
     assert [r.title for r in results] == ["Spy Film"]
+    # The fallback pick says it is not on what was asked for.
+    assert results[0].not_on_platforms == ["Netflix"]
+
+
+def test_on_platform_picks_are_not_marked_off_platform():
+    on = make_meta("On Netflix", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.return_value = ["Netflix"]
+    llm = make_mock_llm_sequence(["[]", _ranked("On Netflix")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
+
+    assert [r.title for r in results] == ["On Netflix"]
+    assert results[0].not_on_platforms == []
+
+
+@pytest.mark.parametrize("requested, tmdb_name", [
+    ("Max", "HBO Max"),
+    ("hbo", "HBO Max Amazon Channel"),
+    ("Apple TV Plus", "Apple TV"),
+    ("Paramount Plus", "Paramount Plus Premium"),
+    ("Peacock", "Peacock Premium Plus"),
+])
+def test_requested_platform_matches_tmdb_provider_names_by_brand(requested, tmdb_name):
+    off = make_meta("Off Service", tmdb_id=1, content_type="movie")
+    on = make_meta("On Service", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [off, on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: [tmdb_name] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("On Service")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=[requested]))
+
+    rank_prompt = llm.generate.call_args_list[1].args[0]
+    assert "On Service" in rank_prompt and "Off Service" not in rank_prompt
+    assert [r.title for r in results] == ["On Service"]
+    assert results[0].not_on_platforms == []
 
 
 def test_refill_prompt_names_suggestions_that_were_filtered_out():

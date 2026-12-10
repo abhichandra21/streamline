@@ -301,6 +301,7 @@ function canonicalProvider(raw) {
     ['apple tv', 'Apple TV+'],
     ['hulu', 'Hulu'],
     ['peacock', 'Peacock'],
+    ['hbo', 'HBO Max'],
   ];
   for (const [kw, label] of brands) {
     if (low.includes(kw)) return { key: label.toLowerCase(), label };
