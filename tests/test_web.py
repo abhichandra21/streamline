@@ -1921,6 +1921,29 @@ class TestArchiveRoutes:
         assert len(ratings) == 1
         assert ratings[0]["rating"] == "more"
 
+    def test_same_name_titles_get_separate_rating_widgets(self, client, tmp_path, monkeypatch):
+        """Fargo the show and Fargo the film can sit on one results page. Their
+        rating widgets need different element ids, or a click under one card
+        swaps in (and later saves) the other title."""
+        import re
+        from recommender.user_store import init_db
+
+        db = str(tmp_path / "test.db")
+        init_db(db)
+        monkeypatch.setattr("config.EVENT_DB_PATH", db)
+        monkeypatch.setattr("config.FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+        monkeypatch.setattr("config.PROFILE_STALE_FLAG", str(tmp_path / "stale"))
+
+        def _ids(route, **fields):
+            html = client.post(route, data={**_csrf_form(), "title": "Fargo", **fields}).get_data(as_text=True)
+            return set(re.findall(r'id="(rating-[^"]+)"', html))
+
+        for route, extra in (("/archive/add", {}), ("/archive/rate", {"rating": "more"})):
+            show = _ids(route, content_type="tv", tmdb_id="60622", **extra)
+            film = _ids(route, content_type="movie", tmdb_id="275", **extra)
+            assert show and film, route
+            assert show.isdisjoint(film), route
+
     def test_clear_rating(self, client, tmp_path, monkeypatch):
         from recommender.user_store import init_db, rate_title, load_ratings
 
@@ -4519,3 +4542,23 @@ class TestBackups:
         assert web._start_backup() == "j1"
         assert web._start_backup(force=True) == "j1"
         assert submitted == ["backup"]
+
+
+def test_result_cards_use_the_ranked_titles_own_tmdb_id(monkeypatch):
+    """A result keeps the TMDB title it was ranked as; no title search picks another."""
+    from unittest.mock import MagicMock
+    from recommender import web
+    from recommender.models import Recommendation
+
+    us = MagicMock()
+    us.is_manually_watched.return_value = False
+    monkeypatch.setattr(web, "_load_user_state", lambda: us)
+    ctx = MagicMock()
+    rec = Recommendation(title="Fargo", content_type="movie", score=0.9, vote_average=8.1,
+                         genres=["Crime"], explanation="the film", tmdb_id=275)
+
+    items = web._build_result_items([rec], ctx)
+
+    ctx.tmdb_client.get_metadata.assert_not_called()
+    assert items[0]["tmdb_id"] == 275
+    assert items[0]["tmdb_url"] == "https://www.themoviedb.org/movie/275"

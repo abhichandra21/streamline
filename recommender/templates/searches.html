@@ -290,6 +290,7 @@ function canonicalProvider(raw) {
     .replace(/\s+apple tv channel$/, '')
     .replace(/\s+roku premium channel$/, '')
     .trim();
+  if (low === 'max') return { key: 'hbo max', label: 'HBO Max' };
   const brands = [
     ['netflix', 'Netflix'],
     ['amazon prime', 'Amazon Prime Video'],
@@ -301,6 +302,7 @@ function canonicalProvider(raw) {
     ['apple tv', 'Apple TV+'],
     ['hulu', 'Hulu'],
     ['peacock', 'Peacock'],
+    ['hbo', 'HBO Max'],
   ];
   for (const [kw, label] of brands) {
     if (low.includes(kw)) return { key: label.toLowerCase(), label };

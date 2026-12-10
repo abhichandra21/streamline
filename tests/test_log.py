@@ -222,6 +222,22 @@ class TestSharedFileHandler:
         content = log_file.read_text()
         assert "GET /status 200" in content
 
+    def test_debug_log_level_reaches_shared_log_file(self, tmp_path):
+        # Setting up the werkzeug logger must not put the shared file handler
+        # back to INFO, or log_level: DEBUG never reaches app.log.
+        log_file = tmp_path / "app.log"
+        with patch("config.APP_LOG_PATH", str(log_file)), \
+             patch("config.LOG_LEVEL", "DEBUG"):
+            from recommender.log import setup_logging
+            setup_logging()
+
+        logging.getLogger("recommender.test_debug_file").debug("debug line for the file")
+        logging.getLogger("werkzeug").debug("werkzeug debug noise")
+
+        content = log_file.read_text()
+        assert "debug line for the file" in content
+        assert "werkzeug debug noise" not in content
+
 
 # ── Web UI /logs route ────────────────────────────────────────────────────────
 

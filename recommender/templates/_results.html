@@ -10,6 +10,17 @@
     class="btn-ghost" style="padding:3px 10px; font-size:0.55rem; cursor:pointer;">Clear</button>
 </div>
 
+{# Set when nothing on the services the query named fit, so search fell back
+   to other services. Every result carries the same list; older saved
+   results have no key at all. #}
+{% set off = namespace(names=[]) %}
+{% for r in results %}{% if not off.names and r.not_on_platforms|default([]) %}{% set off.names = r.not_on_platforms %}{% endif %}{% endfor %}
+{% if off.names %}
+<p id="lr-off-platform" style="margin:0 0 0.6rem; padding:0.45rem 0.75rem; min-width:0; border-left:2px solid var(--muted); font-size:0.82rem; line-height:1.5; color:var(--body);">
+  Nothing on {{ off.names | join(" or ") }} fit this search. These picks are on other services.
+</p>
+{% endif %}
+
 <!-- Filter / sort bar -->
 <div id="lr-controls" style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap; margin-bottom:0.75rem; padding:0.5rem 0.75rem; background:var(--surface); border:1px solid var(--border); border-radius:5px;">
   <!-- Type pills -->

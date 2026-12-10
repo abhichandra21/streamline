@@ -209,7 +209,7 @@ def test_ask_trim_reserves_llm_suggestions(monkeypatch):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = set(meta_dict.keys())
+        captured["titles"] = {m.title for m in meta_dict.values()}
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -861,7 +861,7 @@ def _run_ask_capturing_enriched(monkeypatch, candidates, intent):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = list(meta_dict.keys())
+        captured["titles"] = [m.title for m in meta_dict.values()]
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -1155,7 +1155,7 @@ def test_ask_min_rating_uses_imdb_rating_when_known(monkeypatch, tmp_path):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1202,7 +1202,7 @@ def test_ask_rating_floor_runs_before_runtime_fallback(monkeypatch):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1529,7 +1529,7 @@ def test_ask_related_titles_respect_requested_type_and_years():
     captured = {}
 
     def fake_enrich(meta_dict, *a, **k):
-        captured.update(meta_dict)
+        captured.update({m.title: m for m in meta_dict.values()})
         return {}
 
     with patch("recommender.query_engine.enrich_batch", side_effect=fake_enrich):
@@ -1653,6 +1653,76 @@ def test_off_platform_fallback_survives_when_no_on_platform_pick_fits():
         results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
 
     assert [r.title for r in results] == ["Spy Film"]
+    # The fallback pick says it is not on what was asked for.
+    assert results[0].not_on_platforms == ["Netflix"]
+
+
+def test_on_platform_picks_are_not_marked_off_platform():
+    on = make_meta("On Netflix", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.return_value = ["Netflix"]
+    llm = make_mock_llm_sequence(["[]", _ranked("On Netflix")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
+
+    assert [r.title for r in results] == ["On Netflix"]
+    assert results[0].not_on_platforms == []
+
+
+def test_off_platform_notice_is_dropped_when_a_refill_finds_an_on_platform_pick():
+    off = make_meta("Off A", tmdb_id=1, content_type="movie")
+    on = make_meta("On B", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    # Round 1 sees only the off-platform title; the refill reaches the Netflix one.
+    tmdb.search_by_filters.side_effect = [[off], [off, on], [off, on]]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: ["Netflix"] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("Off A"), "[]", _ranked("On B"), "[]"])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=2, platforms=["Netflix"]))
+
+    assert sorted(r.title for r in results) == ["Off A", "On B"]
+    # One pick is on Netflix, so "nothing on Netflix fit" would be false.
+    assert all(r.not_on_platforms == [] for r in results)
+
+
+@pytest.mark.parametrize("requested, tmdb_name", [
+    ("Max", "HBO Max"),
+    ("HBO Max", "Max"),
+    ("hbo", "Max Amazon Channel"),
+    ("hbo", "HBO Max Amazon Channel"),
+    ("Apple TV Plus", "Apple TV"),
+    ("Paramount Plus", "Paramount Plus Premium"),
+    ("Peacock", "Peacock Premium Plus"),
+])
+def test_requested_platform_matches_tmdb_provider_names_by_brand(requested, tmdb_name):
+    off = make_meta("Off Service", tmdb_id=1, content_type="movie")
+    on = make_meta("On Service", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [off, on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: [tmdb_name] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("On Service")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=[requested]))
+
+    rank_prompt = llm.generate.call_args_list[1].args[0]
+    assert "On Service" in rank_prompt and "Off Service" not in rank_prompt
+    assert [r.title for r in results] == ["On Service"]
+    assert results[0].not_on_platforms == []
 
 
 def test_refill_prompt_names_suggestions_that_were_filtered_out():
@@ -1903,6 +1973,66 @@ def test_ask_end_year_only_lets_titles_before_min_year_in(monkeypatch):
 
     assert tmdb.search_by_filters.call_args.kwargs["year_from"] is None
     assert [r.title for r in results] == ["Nineties Film"]
+
+
+# ── Same-name titles keep their own identity ──────────────────────────────────
+
+def _fargo_pair():
+    show = make_meta("Fargo", tmdb_id=60622, content_type="tv", vote_avg=8.9)
+    film = make_meta("Fargo", tmdb_id=275, content_type="movie", vote_avg=8.1)
+    return show, film
+
+
+def test_ranker_picks_the_numbered_candidate_when_titles_repeat():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps(
+        [{"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9}]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 1)
+
+    assert [(r.content_type, r.tmdb_id, r.vote_average) for r in results] == [("movie", 275, 8.1)]
+    assert "id: integer" in llm.generate.call_args.args[0]
+
+
+def test_ranker_returns_both_same_name_titles_once_each():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps([
+        {"id": 1, "title": "Fargo", "explanation": "the show", "score": 0.95},
+        {"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9},
+        {"id": 2, "title": "Fargo", "explanation": "the film again", "score": 0.9},
+    ]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 3)
+
+    assert [(r.content_type, r.tmdb_id, r.explanation) for r in results] == [
+        ("tv", 60622, "the show"), ("movie", 275, "the film")]
+
+
+def test_ranker_without_ids_still_matches_unique_titles_by_name():
+    a = make_meta("Alpha", tmdb_id=5, content_type="movie")
+    llm = make_mock_llm(_ranked("Alpha"))
+
+    results = rank_candidates("q", "P", [a], {}, llm, 1)
+
+    assert [(r.title, r.tmdb_id) for r in results] == [("Alpha", 5)]
+
+
+def test_both_same_name_candidates_are_enriched():
+    show, film = _fargo_pair()
+    tmdb = MagicMock()
+    tmdb.search_by_filters.side_effect = lambda content_type, **kw: [show] if content_type == "tv" else [film]
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]", "[]"])
+    seen = {}
+
+    def _enrich(meta_dict, *a, **kw):
+        seen["metas"] = sorted((m.content_type, m.tmdb_id) for m in meta_dict.values())
+        return {}
+
+    with patch("recommender.query_engine.enrich_batch", side_effect=_enrich):
+        ask("q", _request_ctx(tmdb, llm), intent_override=_request_intent(content_type="both"))
+
+    assert seen["metas"] == [("movie", 275), ("tv", 60622)]
 
 
 # ── The min_year default reaches the prompts ──────────────────────────────────

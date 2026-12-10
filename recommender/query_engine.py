@@ -1,3 +1,4 @@
+import collections
 import json
 import logging
 import math
@@ -31,9 +32,9 @@ PLATFORM_ALIASES: dict[str, str] = {
     "apple tv": "Apple TV Plus",
     "apple tv+": "Apple TV Plus",
     "apple": "Apple TV Plus",
-    "hbo": "Max",
-    "hbo max": "Max",
-    "max": "Max",
+    "hbo": "HBO Max",
+    "hbo max": "HBO Max",
+    "max": "HBO Max",
     "disney": "Disney Plus",
     "disney+": "Disney Plus",
     "disney plus": "Disney Plus",
@@ -58,6 +59,47 @@ PLATFORM_ALIASES: dict[str, str] = {
     "now tv": "Now TV",
     "now": "Now TV",
 }
+
+# Brand grouping for granular TMDB streaming-provider names (consolidates
+# ad-supported tiers, channel resells, and aliases). Used both to match a
+# requested platform and to display providers on cards. Mirrors the
+# client-side canonicalProvider() on the Searches page.
+_PROVIDER_SUFFIXES = (" with ads", " amazon channel", " apple tv channel",
+                      " roku premium channel")
+_PROVIDER_BRANDS = (
+    ("netflix", "Netflix"),
+    ("amazon prime", "Amazon Prime Video"),
+    ("prime video", "Amazon Prime Video"),
+    ("disney", "Disney+"),
+    ("paramount", "Paramount+"),
+    ("britbox", "BritBox"),
+    ("acorn", "Acorn TV"),
+    ("apple tv", "Apple TV+"),
+    ("hulu", "Hulu"),
+    ("peacock", "Peacock"),
+    ("hbo", "HBO Max"),
+)
+
+
+def _canonical_provider(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    for suffix in _PROVIDER_SUFFIXES:
+        if low.endswith(suffix):
+            low = low[: -len(suffix)].strip()
+    # TMDB called HBO Max plain "Max" for a while, and saved provider files
+    # never expire. Matched exactly, since "max" is inside "Cinemax".
+    if low == "max":
+        return "HBO Max"
+    for keyword, label in _PROVIDER_BRANDS:
+        if keyword in low:
+            return label
+    return low.title()
+
+
+def _on_platforms(provider_names: list[str] | None, requested_brands: list[str]) -> bool:
+    """True if any of a title's TMDB provider names is one of the requested brands."""
+    return any(_canonical_provider(n) in requested_brands for n in (provider_names or []))
+
 
 MIN_QUERY_MATCH_SCORE = 0.6
 
@@ -256,7 +298,7 @@ def parse_intent(
         '"the single best" or "one recommendation"; use 5-10 for "a lot" or "many options"\n'
         '- platforms: list of streaming platform names the user wants e.g. ["Netflix"] '
         'from "on Netflix" or "available on Prime" — use exact names like '
-        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "Max", "Disney Plus", '
+        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "HBO Max", "Disney Plus", '
         '"Paramount Plus", "Peacock", "Hulu"; empty list if no platform specified\n'
         f'{context_section}\n'
         f'Query: "{query}"'
@@ -331,7 +373,10 @@ def rank_candidates(
 ) -> list[Recommendation]:
     """Rank candidates against taste profile."""
     log.debug("Ranking %d candidates for query: %r (top_n=%d)", len(candidates), query, top_n)
-    meta_by_title = {c.title: c for c in candidates}
+    # Picks come back by candidate number, since two candidates can share a
+    # title. A bare title is accepted only when it names a single candidate.
+    title_counts = collections.Counter(c.title for c in candidates)
+    meta_by_title = {c.title: c for c in candidates if title_counts[c.title] == 1}
 
     cands_str = '\n'.join(
         f"{i+1}. {c.title}, {c.release_year or 'year unknown'}, "
@@ -362,6 +407,7 @@ def rank_candidates(
         'If you would have to qualify the explanation, as in "only partly a spy show", '
         '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n\n'
         'Return ONLY valid JSON: a list of objects with fields:\n'
+        '- id: integer (the candidate\'s number from the list above)\n'
         '- title: string (exact title from candidates)\n'
         '- fits_request: boolean (true only if it fits every part of the query)\n'
         '- explanation: string (1-2 sentences why this fits the query and this user)\n'
@@ -379,11 +425,24 @@ def rank_candidates(
         log.warning("Failed to parse ranking response: %s", exc)
         return []
     results = []
+    picked: set[int] = set()
     for item in ranked:
         title = item.get('title', '')
-        if title not in meta_by_title:
+        number = item.get('id')
+        numbered = (isinstance(number, int) and not isinstance(number, bool)
+                    and 1 <= number <= len(candidates))
+        # A number whose candidate has another title is a slip; a unique title wins.
+        if numbered and (candidates[number - 1].title == title or title not in meta_by_title):
+            index = number - 1
+        elif title in meta_by_title:
+            index = candidates.index(meta_by_title[title])
+        else:
             log.debug("Ranked title not in candidates, skipping: %r", title)
             continue
+        if index in picked:
+            continue
+        meta = candidates[index]
+        title = meta.title
         if item.get('fits_request') is False:
             log.debug("Ranker says title misses part of the request, skipping: %r", title)
             continue
@@ -391,7 +450,7 @@ def rank_candidates(
         if score < MIN_QUERY_MATCH_SCORE:
             log.debug("Ranked title below query threshold, skipping: %r (score=%.2f)", title, score)
             continue
-        meta = meta_by_title[title]
+        picked.add(index)
         results.append(Recommendation(
             title=title,
             content_type=meta.content_type,
@@ -400,6 +459,7 @@ def rank_candidates(
             genres=meta.genres,
             explanation=item.get('explanation', ''),
             rating_source=meta.rating_source,
+            tmdb_id=meta.tmdb_id,
         ))
     log.debug("Ranking returned %d results", len(results))
     return results[:top_n]
@@ -1036,9 +1096,12 @@ def ask(
         # Keep only what is on the requested services before ranking. Ranking
         # first and filtering after let a pool mostly on other services fill
         # every ranked slot, leaving nothing on the service the user asked for.
+        # Compared by brand, since TMDB lists tiers and resells under several
+        # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
         requested_platforms = [
-            PLATFORM_ALIASES.get(p.lower(), p) for p in (intent.platforms or [])
-        ] or [PLATFORM_ALIASES.get(p.lower(), p) for p in config.STREAMING_PLATFORMS]
+            _canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
+            for p in (intent.platforms or config.STREAMING_PLATFORMS)
+        ]
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1046,7 +1109,7 @@ def ask(
                     c.tmdb_id, c.content_type, ctx.watch_region, ctx.providers_cache_dir),
                 candidates)
             on_platform = [c for c, names in zip(candidates, providers)
-                           if any(p in (names or []) for p in requested_platforms)]
+                           if _on_platforms(names, requested_platforms)]
             log.debug("On requested platforms %s: %d of %d candidates",
                       requested_platforms, len(on_platform), len(candidates))
             # The first round keeps the whole pool when nothing is on the
@@ -1085,13 +1148,12 @@ def ask(
             candidates = kept
 
         log.debug("Enriching %d candidates", len(candidates))
-        meta_dict = {c.title: c for c in candidates}
+        # Keyed by identity: two candidates can share a title.
+        meta_dict = {enrichment_key(c): c for c in candidates}
         enrichments = enrich_batch(meta_dict, ctx.cache_dir, ctx.llm)
 
         # Annotate results with streaming provider data (and optionally filter by platform).
         if ctx.providers_cache_dir:
-            meta_by_title = {c.title: c for c in candidates}
-
             # Rank with a larger pool when platform filtering is active, so we have
             # enough candidates after discarding titles not on the requested service.
             rank_size = max(intent.top_n * 3, 15) if requested_platforms else intent.top_n
@@ -1102,16 +1164,15 @@ def ask(
             annotated = []
             unfiltered = []
             for rec in results:
-                meta = meta_by_title.get(rec.title)
-                if meta and meta.content_type:
+                if rec.tmdb_id and rec.content_type:
                     providers = ctx.tmdb_client.get_watch_providers(
-                        meta.tmdb_id, meta.content_type,
+                        rec.tmdb_id, rec.content_type,
                         ctx.watch_region, ctx.providers_cache_dir,
                     )
                     rec.streaming_providers = providers
                 unfiltered.append(rec)
                 if requested_platforms:
-                    if not any(p in rec.streaming_providers for p in requested_platforms):
+                    if not _on_platforms(rec.streaming_providers, requested_platforms):
                         log.debug("Filtering out %r — not on requested platforms %s", rec.title, requested_platforms)
                         continue
                 annotated.append(rec)
@@ -1128,6 +1189,9 @@ def ask(
             if first_round and not annotated and unfiltered and requested_platforms:
                 log.debug("Platform filter removed all results — returning unfiltered top %d", intent.top_n)
                 annotated = unfiltered[:intent.top_n]
+                # Tell the user these are not on what they asked for.
+                for rec in annotated:
+                    rec.not_on_platforms = list(requested_platforms)
 
             return annotated
 
@@ -1156,12 +1220,19 @@ def ask(
         if config.MIN_RATING > 0:
             fresh = [c for c in fresh if c.rating >= config.MIN_RATING]
         if fresh:
-            seen_titles = {r.title for r in results}
-            results += [r for r in _rank_pool(fresh, context_note, first_round=False) if r.title not in seen_titles]
+            seen = {(r.content_type, r.tmdb_id) for r in results}
+            results += [r for r in _rank_pool(fresh, context_note, first_round=False)
+                        if (r.content_type, r.tmdb_id) not in seen]
             results.sort(key=lambda r: r.score, reverse=True)
             results = results[:intent.top_n]
         elif not discover_full and not suggested_any:
             break   # both sources are out of titles; another round would find nothing
+
+    # A refill can add a pick that is on the requested service next to
+    # first-round fallback picks; "nothing on X fit" is then false.
+    if any(not r.not_on_platforms for r in results):
+        for r in results:
+            r.not_on_platforms = []
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent
