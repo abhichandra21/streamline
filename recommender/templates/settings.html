@@ -420,13 +420,14 @@
         <option value="anthropic" {{ 'selected' if cfg.provider == 'anthropic' }}>Anthropic (Claude)</option>
         <option value="gemini" {{ 'selected' if cfg.provider == 'gemini' }}>Google (Gemini)</option>
         <option value="openai" {{ 'selected' if cfg.provider == 'openai' }}>OpenAI / Compatible</option>
+        <option value="tollfree" {{ 'selected' if cfg.provider == 'tollfree' }}>tollfree (subscriptions, no API cost)</option>
       </select>
       <span class="form-hint">Active provider for all LLM calls. Override per-query with --provider.</span>
     </div>
 
-    {% set default_key_envs = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY'} %}
+    {% set default_key_envs = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY', 'tollfree': 'TOLLFREE_API_KEY'} %}
     <div style="margin-top:1rem;">
-      {% for p in ['anthropic', 'gemini', 'openai'] %}
+      {% for p in ['anthropic', 'gemini', 'openai', 'tollfree'] %}
       <div data-provider-panel="{{ p }}" style="display:{{ 'block' if p == cfg.provider else 'none' }};">
         <div class="form-grid" style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
           <div class="form-row">

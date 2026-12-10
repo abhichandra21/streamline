@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import config
-from .llm import LLMClient
+from .llm import LLMClient, LLMNoRetryError
 from .tmdb_client import TmdbMetadata
 
 log = logging.getLogger("recommender.enricher")
@@ -90,7 +90,8 @@ def enrich(metadata: TmdbMetadata, cache_dir: str, client: LLMClient) -> str:
             path.write_text(description)
             break
         except Exception as exc:
-            if ("429" in str(exc) or "rate" in str(exc).lower()
+            if not isinstance(exc, LLMNoRetryError) and (
+                    "429" in str(exc) or "rate" in str(exc).lower()
                     or "RESOURCE_EXHAUSTED" in str(exc)):
                 log.debug("Rate limited during enrichment, waiting %ds...", config.RATE_LIMIT_WAIT)
                 time.sleep(config.RATE_LIMIT_WAIT)

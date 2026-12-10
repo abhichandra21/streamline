@@ -3212,6 +3212,7 @@ _SETTINGS_DEFAULTS = {
         "anthropic": {"fast": "claude-haiku-4-5-20251001", "reason": "claude-sonnet-5-5"},
         "gemini": {"fast": "gemini-2.5-flash", "reason": "gemini-2.5-flash"},
         "openai": {"fast": "gpt-4.1-mini", "reason": "gpt-4.1", "base_url": None},
+        "tollfree": {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5"},
     },
     "llm": {
         "timeout_fast": 30, "timeout_reason": 60,
@@ -3725,7 +3726,7 @@ def settings_save() -> str:
 
     cfg["provider"] = form.get("provider", "anthropic")
     cfg.setdefault("models", {})
-    for p in ["anthropic", "gemini", "openai"]:
+    for p in ["anthropic", "gemini", "openai", "tollfree"]:
         existing = cfg["models"].get(p, {})
         provider_cfg = {
             "fast": (form.get(f"{p}_fast") or existing.get("fast", "")).strip(),

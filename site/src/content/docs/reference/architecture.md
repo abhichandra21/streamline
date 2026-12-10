@@ -244,7 +244,7 @@ Streaming provider names are consolidated server-side (`_consolidate_providers()
 
 ### LLM Abstraction (`recommender/llm.py`)
 
-ABC-based `LLMClient` with `AnthropicClient`, `GeminiClient`, and `OpenAIClient` (which also serves `local`, any OpenAI-compatible endpoint such as Ollama). Call sites use roles instead of model names:
+ABC-based `LLMClient` with `AnthropicClient`, `GeminiClient`, and `OpenAIClient` (which also serves `local`, any OpenAI-compatible endpoint such as Ollama, and `tollfree`, the local subscription service). Call sites use roles instead of model names:
 - `role="fast"` — enrichment (high volume, simple descriptions)
 - `role="reason"` — intent parsing, ranking, taste profile, suggestions (complex reasoning)
 

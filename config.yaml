@@ -23,6 +23,18 @@ models:
     thinking: true
     thinking_token_scale: 1          # Ollama counts reasoning inside the same generation budget
     thinking_token_floor: 0          # Do not inflate small local calls to 8000 tokens
+  # tollfree: a local service on the same host that answers through the owner's
+  # Claude and ChatGPT subscriptions. Key in TOLLFREE_API_KEY. Switching between
+  # it and a paid provider is only ever this file's `provider:` (or Settings):
+  # when tollfree fails, calls fail; Streamline never falls back to a paid API.
+  tollfree:
+    fast: claude/haiku-5-5           # keep both roles on claude/: only Claude enforces
+    reason: claude/sonnet-5-5        # max_tokens, so only it reports truncation
+    base_url: http://127.0.0.1:8096/v1
+    timeout_scale: 3                 # one call per provider at a time; up to 60 s of queue
+                                     # wait counts against each llm.timeout_*
+    # Leave `thinking` unset: it would multiply max_tokens (floor 8000) and
+    # tollfree would pass that on to Claude as the real limit.
 llm:
   timeout_fast: 30
   timeout_reason: 60

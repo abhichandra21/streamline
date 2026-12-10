@@ -7,7 +7,7 @@ from pathlib import Path
 
 import config
 from .ingestion.base import SYNTHETIC_TIMESTAMP_PLATFORMS, WatchEvent
-from .llm import LLMClient
+from .llm import LLMClient, LLMNoRetryError
 
 log = logging.getLogger("recommender.profile")
 
@@ -435,18 +435,22 @@ def build(
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
+                    # A profile built with a batch missing is wrong, so stop. Finished
+                    # batches are cached, and the next run resumes from this one.
+                    if isinstance(exc, LLMNoRetryError) or attempt == 2:
+                        raise RuntimeError(
+                            f"Taste profile batch {i + 1}/{total} failed: {exc}. Finished batches "
+                            "are saved; run --refresh-profile again to resume.") from exc
                     err = str(exc).lower()
                     is_retryable = ("rate" in err or "429" in err
                                     or "timeout" in err or "timed out" in err)
-                    if is_retryable and attempt < 2:
+                    if is_retryable:
                         wait = config.RATE_LIMIT_WAIT if "rate" in err or "429" in err else 10
                         reason = "Rate limited" if "429" in err or "rate" in err else "Timed out"
                         log.info("%s, waiting %ds (attempt %d/3)...", reason, wait, attempt + 1)
                         time.sleep(wait)
                     else:
                         log.warning("Batch %d failed (attempt %d): %s", i + 1, attempt + 1, exc)
-                        if attempt == 2:
-                            log.warning("Batch %d failed after 3 retries, skipping.", i + 1)
     except KeyboardInterrupt:
         on_disk = sum(1 for f in _BATCH_DIR.glob("batch_*.txt")) if _BATCH_DIR.exists() else 0
         log.info("Interrupted. %d/%d batches saved to cache.", on_disk, total)
