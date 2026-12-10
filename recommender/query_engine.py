@@ -279,7 +279,13 @@ def parse_intent(
         '- mood_descriptors: list of mood/tone words e.g. ["slow-burn", "feel-good"]\n'
         '- similar_to: list of title names for similarity search\n'
         '- max_runtime_minutes: integer or null\n'
-        '- year_from: integer or null\n'
+        '- year_from: integer or null'
+        + (f'. By default only titles from {config.MIN_YEAR} on are searched. Set year_from '
+           'when the query clearly asks for older work: a decade ("70s thrillers"), "classic" '
+           'or "old", an era, or a director or star known mainly for older work. Do not set it '
+           'just because a similar_to title is old.'
+           if config.MIN_YEAR > 0 else '')
+        + '\n'
         '- year_to: integer or null\n'
         '- unwatched_only: boolean (default true)\n'
         '- special_intent: one of "title_verdict", "watchlist", "family" or null. '
@@ -1014,7 +1020,9 @@ def ask(
                                              similar_to=intent.similar_to,
                                              already_seen=already_seen,
                                              context_note=context_note,
-                                             feedback_block=feedback_block)
+                                             feedback_block=feedback_block,
+                                             year_from=effective_year_from,
+                                             year_to=intent.year_to)
         log.debug("LLM suggested %d titles: %s", len(suggestions), suggestions)
         suggested_titles.update(suggestions)
         suggestion_count = 0
@@ -1239,6 +1247,8 @@ def _generate_suggestions(
     already_seen: list[str] | None = None,
     context_note: str | None = None,
     feedback_block: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
 ) -> list[str]:
     """Ask LLM to suggest specific titles based on query and taste profile."""
     seen_ctx = ""
@@ -1249,6 +1259,15 @@ def _generate_suggestions(
         similar_ctx = f'\nThe user specifically wants something like: {", ".join(similar_to)}.\n'
     # Refinements such as "more obscure" arrive here, so the request can override the defaults below.
     note_ctx = f'Notes on the request: {context_note}\n' if context_note else ''
+    # Titles outside the years are dropped later, so say so rather than waste slots.
+    if year_from and year_to:
+        years_ctx = f'Only titles released from {year_from} to {year_to} count. '
+    elif year_from:
+        years_ctx = f'Only titles released in {year_from} or later count. '
+    elif year_to:
+        years_ctx = f'Only titles released in {year_to} or earlier count. '
+    else:
+        years_ctx = ''
 
     prompt = (
         f'A user asked for: "{query}"\n'
@@ -1262,7 +1281,7 @@ def _generate_suggestions(
         'movies, specials, episodes, documentaries about the subject, or anime unless asked. '
         'The user has seen about 2,000 titles including most famous classics, so list more '
         'than you think is needed; anything already seen is removed automatically. '
-        f'{seen_ctx}\n'
+        f'{years_ctx}{seen_ctx}\n'
         'Return ONLY a JSON array of exact title strings.'
     )
     response_text = client.generate(prompt, role="reason", max_tokens=config.TOKENS_SUGGESTIONS,
