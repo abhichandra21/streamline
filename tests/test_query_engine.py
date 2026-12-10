@@ -1903,3 +1903,48 @@ def test_ask_end_year_only_lets_titles_before_min_year_in(monkeypatch):
 
     assert tmdb.search_by_filters.call_args.kwargs["year_from"] is None
     assert [r.title for r in results] == ["Nineties Film"]
+
+
+# ── The min_year default reaches the prompts ──────────────────────────────────
+
+def test_intent_prompt_explains_when_to_lift_the_year_floor(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 2000)
+    client = make_mock_llm("{}")
+    parse_intent("best Hitchcock films", client)
+    prompt = client.generate.call_args.args[0]
+    assert "only titles from 2000 on are searched" in prompt
+    assert "Do not set it just because a similar_to title is old" in prompt
+
+
+def test_intent_prompt_has_no_year_floor_note_without_min_year(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 0)
+    client = make_mock_llm("{}")
+    parse_intent("best Hitchcock films", client)
+    assert "are searched" not in client.generate.call_args.args[0]
+
+
+def test_suggestion_prompt_names_the_year_range():
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm, year_from=2000)
+    assert "Only titles released in 2000 or later count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("70s thrillers", "P", llm, year_from=1970, year_to=1979)
+    assert "Only titles released from 1970 to 1979 count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm)
+    assert "Only titles released" not in llm.generate.call_args.args[0]
+
+
+def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 2000)
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]"])
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        ask("spy movies", _request_ctx(tmdb, llm), intent_override=_request_intent())
+
+    assert "Only titles released in 2000 or later count" in llm.generate.call_args_list[0].args[0]
