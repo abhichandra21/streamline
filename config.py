@@ -194,7 +194,7 @@ TOKENS_RANKING = _llm_cfg.get("tokens_ranking", 2000)
 TOKENS_SUGGESTIONS = _llm_cfg.get("tokens_suggestions", 1000)
 TOKENS_PROFILE_BATCH = _llm_cfg.get("tokens_profile_batch", 13000)
 TOKENS_PROFILE_MERGE = _llm_cfg.get("tokens_profile_merge", 26000)
-TOKENS_PROFILE_CLUSTERS = _llm_cfg.get("tokens_profile_clusters", 2000)
+TOKENS_PROFILE_CLUSTERS = _llm_cfg.get("tokens_profile_clusters", 8000)
 TOKENS_ABANDONED = _llm_cfg.get("tokens_abandoned", 500)
 
 # Taste profile
