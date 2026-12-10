@@ -311,7 +311,7 @@ def _merge_profiles(
         f"{profiles_str}"
     )
     clusters_text = client.generate(cluster_prompt, role="reason",
-                                     max_tokens=500, timeout=config.TIMEOUT_PROFILE_MERGE).strip()
+                                     max_tokens=config.TOKENS_PROFILE_CLUSTERS, timeout=config.TIMEOUT_PROFILE_MERGE).strip()
     log.debug("Extracted clusters: %s", clusters_text[:500])
 
     # Enforce maximum clusters and keep family/co-viewing patterns from occupying the top slots.

@@ -46,6 +46,7 @@ llm:
   tokens_suggestions: 1000
   tokens_profile_batch: 13000
   tokens_profile_merge: 26000
+  tokens_profile_clusters: 8000   # cluster list before the merge; thinking counts toward it on 5.5 models
   tokens_abandoned: 500
   profile_batch_size: 200
   rate_limit_wait: 65
