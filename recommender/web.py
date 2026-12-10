@@ -2839,6 +2839,14 @@ def watchlist_remove() -> str:
     return ""
 
 
+def _widget_uid(prefix: str, title: str, content_type: str, tmdb_id: int | None) -> str:
+    """Element id for a title's rating widget. Two cards can share a title
+    (Fargo the show and the film), so the type and TMDB ID are part of it;
+    a shared id would let a click under one card swap in, and later save,
+    the other title."""
+    return f"{prefix}-{hash((title, content_type, tmdb_id)) & 0xFFFFFF:06x}"
+
+
 @app.route("/watchlist/watched", methods=["POST"])
 def watchlist_watched() -> str:
     title = (request.form.get("title") or "").strip()
@@ -2848,7 +2856,7 @@ def watchlist_watched() -> str:
         return "Missing title", 400
     _ensure_user_store_once()
     user_store.mark_watched_from_watchlist(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id)
-    uid = f"wl-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("wl", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid, context="watchlist")
 
@@ -2882,7 +2890,7 @@ def archive_add() -> str:
             pass
     user_store.add_to_archive(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id, source="web")
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
 
@@ -3004,7 +3012,7 @@ def archive_confirm() -> str:
         return "Invalid resolution", 400
 
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(final_title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", final_title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=final_title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
 
@@ -3070,7 +3078,7 @@ def archive_rate() -> str:
     if context == "watchlist":
         return ""
     current = None if rating == "clear" else rating
-    uid = f"rt-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("rt", title, ct, tmdb_id)
     return render_template("_rating_state.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, current_rating=current, uid=uid)
 
