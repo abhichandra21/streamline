@@ -1674,8 +1674,31 @@ def test_on_platform_picks_are_not_marked_off_platform():
     assert results[0].not_on_platforms == []
 
 
+def test_off_platform_notice_is_dropped_when_a_refill_finds_an_on_platform_pick():
+    off = make_meta("Off A", tmdb_id=1, content_type="movie")
+    on = make_meta("On B", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    # Round 1 sees only the off-platform title; the refill reaches the Netflix one.
+    tmdb.search_by_filters.side_effect = [[off], [off, on], [off, on]]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: ["Netflix"] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("Off A"), "[]", _ranked("On B"), "[]"])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=2, platforms=["Netflix"]))
+
+    assert sorted(r.title for r in results) == ["Off A", "On B"]
+    # One pick is on Netflix, so "nothing on Netflix fit" would be false.
+    assert all(r.not_on_platforms == [] for r in results)
+
+
 @pytest.mark.parametrize("requested, tmdb_name", [
     ("Max", "HBO Max"),
+    ("HBO Max", "Max"),
+    ("hbo", "Max Amazon Channel"),
     ("hbo", "HBO Max Amazon Channel"),
     ("Apple TV Plus", "Apple TV"),
     ("Paramount Plus", "Paramount Plus Premium"),

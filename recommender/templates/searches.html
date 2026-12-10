@@ -290,6 +290,7 @@ function canonicalProvider(raw) {
     .replace(/\s+apple tv channel$/, '')
     .replace(/\s+roku premium channel$/, '')
     .trim();
+  if (low === 'max') return { key: 'hbo max', label: 'HBO Max' };
   const brands = [
     ['netflix', 'Netflix'],
     ['amazon prime', 'Amazon Prime Video'],

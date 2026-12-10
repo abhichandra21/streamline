@@ -85,6 +85,10 @@ def _canonical_provider(raw: str) -> str:
     for suffix in _PROVIDER_SUFFIXES:
         if low.endswith(suffix):
             low = low[: -len(suffix)].strip()
+    # TMDB called HBO Max plain "Max" for a while, and saved provider files
+    # never expire. Matched exactly, since "max" is inside "Cinemax".
+    if low == "max":
+        return "HBO Max"
     for keyword, label in _PROVIDER_BRANDS:
         if keyword in low:
             return label
@@ -1197,6 +1201,12 @@ def ask(
             results = results[:intent.top_n]
         elif not discover_full and not suggested_any:
             break   # both sources are out of titles; another round would find nothing
+
+    # A refill can add a pick that is on the requested service next to
+    # first-round fallback picks; "nothing on X fit" is then false.
+    if any(not r.not_on_platforms for r in results):
+        for r in results:
+            r.not_on_platforms = []
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent
