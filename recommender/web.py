@@ -268,14 +268,20 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
     items = []
     us = _load_user_state()
     for r in results:
-        meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
-        poster = _get_poster_url(meta.tmdb_id, r.content_type) if meta else None
+        # A ranked pick carries its own TMDB ID; searching by title could land
+        # on another title with the same name. Picks without one (title
+        # verdicts, "why not") still fall back to the title search.
+        tmdb_id_val = getattr(r, "tmdb_id", None)
+        if not tmdb_id_val:
+            meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
+            tmdb_id_val = meta.tmdb_id if meta else None
+        poster = _get_poster_url(tmdb_id_val, r.content_type) if tmdb_id_val else None
         tmdb_url = ""
         imdb_url = ""
-        if meta:
+        if tmdb_id_val:
             tmdb_type = "tv" if r.content_type == "tv" else "movie"
-            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{meta.tmdb_id}"
-            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{meta.tmdb_id}.json"
+            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{tmdb_id_val}"
+            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{tmdb_id_val}.json"
             if cache_path.exists():
                 raw = json.loads(cache_path.read_text())
                 imdb_id = raw.get("imdb_id")
@@ -284,7 +290,6 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             if not imdb_url:
                 from urllib.parse import quote
                 imdb_url = f"https://www.imdb.com/find/?q={quote(r.title)}"
-        tmdb_id_val = meta.tmdb_id if meta else None
         state = _title_state(r.title, r.content_type, us, tmdb_id_val)
         items.append({
             "title": r.title,
@@ -2807,6 +2812,14 @@ def watchlist_remove() -> str:
     return ""
 
 
+def _widget_uid(prefix: str, title: str, content_type: str, tmdb_id: int | None) -> str:
+    """Element id for a title's rating widget. Two cards can share a title
+    (Fargo the show and the film), so the type and TMDB ID are part of it;
+    a shared id would let a click under one card swap in, and later save,
+    the other title."""
+    return f"{prefix}-{hash((title, content_type, tmdb_id)) & 0xFFFFFF:06x}"
+
+
 @app.route("/watchlist/watched", methods=["POST"])
 def watchlist_watched() -> str:
     title = (request.form.get("title") or "").strip()
@@ -2816,7 +2829,7 @@ def watchlist_watched() -> str:
         return "Missing title", 400
     _ensure_user_store_once()
     user_store.mark_watched_from_watchlist(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id)
-    uid = f"wl-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("wl", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid, context="watchlist")
 
@@ -2850,7 +2863,7 @@ def archive_add() -> str:
             pass
     user_store.add_to_archive(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id, source="web")
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
 
@@ -2972,7 +2985,7 @@ def archive_confirm() -> str:
         return "Invalid resolution", 400
 
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(final_title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", final_title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=final_title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
 
@@ -3038,7 +3051,7 @@ def archive_rate() -> str:
     if context == "watchlist":
         return ""
     current = None if rating == "clear" else rating
-    uid = f"rt-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("rt", title, ct, tmdb_id)
     return render_template("_rating_state.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, current_rating=current, uid=uid)
 

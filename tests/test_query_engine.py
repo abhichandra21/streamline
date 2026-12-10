@@ -209,7 +209,7 @@ def test_ask_trim_reserves_llm_suggestions(monkeypatch):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = set(meta_dict.keys())
+        captured["titles"] = {m.title for m in meta_dict.values()}
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -861,7 +861,7 @@ def _run_ask_capturing_enriched(monkeypatch, candidates, intent):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = list(meta_dict.keys())
+        captured["titles"] = [m.title for m in meta_dict.values()]
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -1155,7 +1155,7 @@ def test_ask_min_rating_uses_imdb_rating_when_known(monkeypatch, tmp_path):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1202,7 +1202,7 @@ def test_ask_rating_floor_runs_before_runtime_fallback(monkeypatch):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1529,7 +1529,7 @@ def test_ask_related_titles_respect_requested_type_and_years():
     captured = {}
 
     def fake_enrich(meta_dict, *a, **k):
-        captured.update(meta_dict)
+        captured.update({m.title: m for m in meta_dict.values()})
         return {}
 
     with patch("recommender.query_engine.enrich_batch", side_effect=fake_enrich):
@@ -1973,3 +1973,63 @@ def test_ask_end_year_only_lets_titles_before_min_year_in(monkeypatch):
 
     assert tmdb.search_by_filters.call_args.kwargs["year_from"] is None
     assert [r.title for r in results] == ["Nineties Film"]
+
+
+# ── Same-name titles keep their own identity ──────────────────────────────────
+
+def _fargo_pair():
+    show = make_meta("Fargo", tmdb_id=60622, content_type="tv", vote_avg=8.9)
+    film = make_meta("Fargo", tmdb_id=275, content_type="movie", vote_avg=8.1)
+    return show, film
+
+
+def test_ranker_picks_the_numbered_candidate_when_titles_repeat():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps(
+        [{"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9}]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 1)
+
+    assert [(r.content_type, r.tmdb_id, r.vote_average) for r in results] == [("movie", 275, 8.1)]
+    assert "id: integer" in llm.generate.call_args.args[0]
+
+
+def test_ranker_returns_both_same_name_titles_once_each():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps([
+        {"id": 1, "title": "Fargo", "explanation": "the show", "score": 0.95},
+        {"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9},
+        {"id": 2, "title": "Fargo", "explanation": "the film again", "score": 0.9},
+    ]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 3)
+
+    assert [(r.content_type, r.tmdb_id, r.explanation) for r in results] == [
+        ("tv", 60622, "the show"), ("movie", 275, "the film")]
+
+
+def test_ranker_without_ids_still_matches_unique_titles_by_name():
+    a = make_meta("Alpha", tmdb_id=5, content_type="movie")
+    llm = make_mock_llm(_ranked("Alpha"))
+
+    results = rank_candidates("q", "P", [a], {}, llm, 1)
+
+    assert [(r.title, r.tmdb_id) for r in results] == [("Alpha", 5)]
+
+
+def test_both_same_name_candidates_are_enriched():
+    show, film = _fargo_pair()
+    tmdb = MagicMock()
+    tmdb.search_by_filters.side_effect = lambda content_type, **kw: [show] if content_type == "tv" else [film]
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]", "[]"])
+    seen = {}
+
+    def _enrich(meta_dict, *a, **kw):
+        seen["metas"] = sorted((m.content_type, m.tmdb_id) for m in meta_dict.values())
+        return {}
+
+    with patch("recommender.query_engine.enrich_batch", side_effect=_enrich):
+        ask("q", _request_ctx(tmdb, llm), intent_override=_request_intent(content_type="both"))
+
+    assert seen["metas"] == [("movie", 275), ("tv", 60622)]
