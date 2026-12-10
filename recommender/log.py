@@ -143,5 +143,7 @@ def setup_logging(level_override: str | None = None) -> None:
     if not any(isinstance(f, RedactQueryTokens) for f in werkzeug_log.filters):
         werkzeug_log.addFilter(RedactQueryTokens())
     _configure_stream_handler(werkzeug_log, stream_level, formatter)
-    # Werkzeug logs are always INFO-bounded (no DEBUG-level traffic worth keeping).
-    _configure_file_handler(werkzeug_log, formatter, logging.INFO)
+    # Werkzeug logs stay INFO-bounded through werkzeug_log's own level above.
+    # The file handler is shared with "recommender", so pass file_level here:
+    # passing INFO would reset the shared handler and drop recommender DEBUG lines.
+    _configure_file_handler(werkzeug_log, formatter, file_level)

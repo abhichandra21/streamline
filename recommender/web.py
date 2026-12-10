@@ -44,7 +44,9 @@ from recommender.jobs import registry as job_registry
 from recommender.llm import create_client
 from recommender.log import setup_logging
 from recommender.enricher import enrichment_key_from_parts
-from recommender.query_engine import RecommendContext, ask, attach_imdb_ratings, _safe_query_intent
+from recommender.query_engine import (
+    RecommendContext, ask, attach_imdb_ratings, _canonical_provider, _safe_query_intent,
+)
 from recommender import loved_it
 from recommender import wizard
 from recommender import wizard_flow
@@ -303,6 +305,7 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             "imdb_url": imdb_url,
             "tmdb_id": tmdb_id_val,
             "user_state": state,
+            "not_on_platforms": list(getattr(r, "not_on_platforms", []) or []),
         })
     return items
 
@@ -2595,36 +2598,6 @@ PLATFORM_LABELS = {
     "hbo": "HBO Max",
     "manual": "Manual",
 }
-
-
-# Brand grouping for granular TMDB streaming-provider names (consolidates
-# ad-supported tiers, channel resells, and aliases). Mirrors the client-side
-# canonicalProvider() on the Searches page.
-_PROVIDER_SUFFIXES = (" with ads", " amazon channel", " apple tv channel",
-                      " roku premium channel")
-_PROVIDER_BRANDS = (
-    ("netflix", "Netflix"),
-    ("amazon prime", "Amazon Prime Video"),
-    ("prime video", "Amazon Prime Video"),
-    ("disney", "Disney+"),
-    ("paramount", "Paramount+"),
-    ("britbox", "BritBox"),
-    ("acorn", "Acorn TV"),
-    ("apple tv", "Apple TV+"),
-    ("hulu", "Hulu"),
-    ("peacock", "Peacock"),
-)
-
-
-def _canonical_provider(raw: str) -> str:
-    low = (raw or "").strip().lower()
-    for suffix in _PROVIDER_SUFFIXES:
-        if low.endswith(suffix):
-            low = low[: -len(suffix)].strip()
-    for keyword, label in _PROVIDER_BRANDS:
-        if keyword in low:
-            return label
-    return low.title()
 
 
 def _consolidate_providers(names: list[str]) -> list[str]:
