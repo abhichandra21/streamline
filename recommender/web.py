@@ -32,7 +32,7 @@ from recommender import backup
 from recommender import history as query_history
 from recommender import imdb_ratings
 from recommender import language_catalog
-from recommender import plex
+from recommender import arr, plex
 from recommender import show_tracker
 from recommender import setup_runs
 from recommender import user_store
@@ -2711,7 +2711,7 @@ def watchlist_page() -> str:
         ctx = None
     for item in items:
         _decorate_saved_item(item, ctx)
-    return render_template("watchlist.html", items=items)
+    return render_template("watchlist.html", items=items, arr_enabled=_arr_enabled())
 
 
 @app.route("/watchlist/export")
@@ -2832,6 +2832,66 @@ def watchlist_watched() -> str:
     uid = _widget_uid("wl", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid, context="watchlist")
+
+
+# ── Send to Radarr / Sonarr ───────────────────────────────────────────────────
+
+def _arr_client(content_type: str) -> arr.ArrClient | None:
+    """Radarr for a film, Sonarr for a show; None when that service has no URL and key saved."""
+    if content_type == "movie":
+        return arr.radarr_client(config.RADARR_URL, config.RADARR_API_KEY)
+    return arr.sonarr_client(config.SONARR_URL, config.SONARR_API_KEY)
+
+
+def _arr_enabled() -> dict[str, bool]:
+    return {"movie": _arr_client("movie") is not None, "tv": _arr_client("tv") is not None}
+
+
+def _arr_destination(content_type: str) -> tuple[str, str]:
+    """The saved root folder and quality profile for a service; blank means the service's first."""
+    saved = config.ARR_SETTINGS.get("radarr" if content_type == "movie" else "sonarr") or {}
+    return saved.get("root_folder") or "", saved.get("quality_profile") or ""
+
+
+@app.route("/watchlist/send", methods=["POST"])
+def watchlist_send() -> str:
+    """Add a watchlist title to Radarr or Sonarr and redraw its card with what happened."""
+    title = (request.form.get("title") or "").strip()
+    ct = request.form.get("content_type", "tv")
+    tmdb_id = request.form.get("tmdb_id", type=int)
+    card_id = request.form.get("card_id", "")
+    if not title or not tmdb_id or not card_id:
+        return "Missing title", 400
+    _ensure_user_store_once()
+    item = next((i for i in user_store.list_saved_titles(config.EVENT_DB_PATH, status="watchlist")
+                 if i["content_type"] == ct and i["tmdb_id"] == tmdb_id), None)
+    if item is None:
+        return "Not on the watchlist", 404
+    try:
+        ctx = _get_context()
+    except Exception:
+        ctx = None
+    _decorate_saved_item(item, ctx)
+
+    client = _arr_client(ct)
+    if client is None:
+        send = {"kind": "error", "message": "Add the URL and API key in Settings first.", "open_url": ""}
+    else:
+        root_folder, quality_profile = _arr_destination(ct)
+        try:
+            if ct == "movie":
+                result = client.add_movie(item["title"], tmdb_id, root_folder, quality_profile)
+            else:
+                tvdb_id = (ctx.tmdb_client.fetch_tv_external_ids(tmdb_id) or {}).get("tvdb_id") if ctx else None
+                if not tvdb_id:
+                    raise arr.ArrError(f"TMDB has no TheTVDB ID for {item['title']}, which Sonarr needs.")
+                result = client.add_series(item["title"], tvdb_id, root_folder, quality_profile)
+            send = {"kind": "exists" if result.already_there else "sent", "message": "", "open_url": result.open_url}
+        except arr.ArrError as exc:
+            log.warning("Send to %s failed for %s: %s", client.name, item["title"], exc)
+            send = {"kind": "error", "message": str(exc), "open_url": ""}
+    return render_template("_watchlist_card.html", item=item, card_id=card_id, send=send,
+                           arr_enabled=_arr_enabled())
 
 
 # ── Archive routes ────────────────────────────────────────────────────────────
@@ -3313,9 +3373,13 @@ _KEY_LABELS = {
     "PLEX_URL": "Plex server URL",
     "PLEX_TOKEN": "Plex token",
     "PLEX_WEBHOOK_TOKEN": "Plex webhook token",
+    "RADARR_URL": "Radarr address",
+    "RADARR_API_KEY": "Radarr API key",
+    "SONARR_URL": "Sonarr address",
+    "SONARR_API_KEY": "Sonarr API key",
 }
 # Not secret, so the page shows it in full.
-_PLAIN_KEYS = {"PLEX_URL"}
+_PLAIN_KEYS = {"PLEX_URL", "RADARR_URL", "SONARR_URL"}
 
 
 def _settings_keys() -> list[dict]:
@@ -3461,6 +3525,7 @@ def _render_settings_page(
     reload_deferred: bool = False,
     keys_saved: bool = False,
     backup_saved: bool = False,
+    arr_saved: bool = False,
 ) -> str:
     resolved_cfg = _resolve_settings_config(cfg if cfg is not None else _load_config_yaml())
     return render_template(
@@ -3477,6 +3542,7 @@ def _render_settings_page(
         backup_settings={"keep": config.BACKUP_KEEP, "folder": config.BACKUP_FOLDER or "",
                          "rclone_remote": config.BACKUP_RCLONE_REMOTE or ""},
         rclone_installed=backup.rclone_installed(),
+        arr_saved=arr_saved, arr_services=_arr_services(),
     )
 
 
@@ -3583,6 +3649,7 @@ def settings_page() -> str:
         reload_deferred=reload_deferred,
         keys_saved=request.args.get("keys_saved") == "1",
         backup_saved=request.args.get("backup_saved") == "1",
+        arr_saved=request.args.get("arr_saved") == "1",
     )
 
 
@@ -3603,6 +3670,67 @@ def settings_keys_save() -> Response:
         "settings_page", keys_saved="1",
         reload_deferred="0" if reload_applied else "1",
     ) + "#keys")
+
+
+# ── Settings: Radarr and Sonarr ───────────────────────────────────────────────
+
+_ARR_SERVICES = (("radarr", "Radarr", "movie"), ("sonarr", "Sonarr", "tv"))
+
+
+def _arr_choices(service: str, root_folders: list[str] | None = None,
+                 profiles: list[str] | None = None, message: str = "", ok: bool = False) -> dict:
+    """What the root folder and quality profile pickers show. Until the service has been
+    asked, the saved choice is the only option; it is kept in the list when the service no longer has it."""
+    content_type = "movie" if service == "radarr" else "tv"
+    label = "Radarr" if service == "radarr" else "Sonarr"
+    folder, profile = _arr_destination(content_type)
+    folders = list(root_folders if root_folders is not None else ([folder] if folder else []))
+    names = list(profiles if profiles is not None else ([profile] if profile else []))
+    if folder and folder not in folders:
+        folders.append(folder)
+    if profile and profile not in names:
+        names.append(profile)
+    return {"service": service, "label": label, "root_folders": folders, "profiles": names,
+            "selected_folder": folder, "selected_profile": profile, "message": message, "ok": ok}
+
+
+def _arr_services() -> list[dict]:
+    return [_arr_choices(service) for service, _label, _ct in _ARR_SERVICES]
+
+
+@app.route("/settings/arr/test", methods=["POST"])
+def settings_arr_test() -> str:
+    """Ask a service with the saved address and key, and answer with the pickers filled in."""
+    service = request.form.get("service", "")
+    if service not in {name for name, _label, _ct in _ARR_SERVICES}:
+        return "Unknown service", 400
+    client = _arr_client("movie" if service == "radarr" else "tv")
+    if client is None:
+        choices = _arr_choices(service, message="Save the address and API key under Keys first.")
+        return render_template("_arr_choices.html", **choices)
+    try:
+        version = client.status().get("version", "")
+        folders = [f["path"] for f in client.root_folders()]
+        profiles = [p["name"] for p in client.quality_profiles()]
+    except arr.ArrError as exc:
+        return render_template("_arr_choices.html", **_arr_choices(service, message=str(exc)))
+    message = f"Connected. {client.name} {version}, {len(folders)} root folders, {len(profiles)} quality profiles."
+    return render_template("_arr_choices.html", **_arr_choices(service, folders, profiles, message, ok=True))
+
+
+@app.route("/settings/arr", methods=["POST"])
+def settings_arr_save() -> Response:
+    """Save where each service puts what the watchlist sends it. Blank means its first."""
+    chosen = {
+        service: {
+            "root_folder": (request.form.get(f"{service}_root_folder") or "").strip(),
+            "quality_profile": (request.form.get(f"{service}_quality_profile") or "").strip(),
+        }
+        for service, _label, _ct in _ARR_SERVICES
+    }
+    _save_config_yaml({"arr": chosen})
+    _reload_app_config()
+    return redirect(url_for("settings_page", arr_saved="1") + "#arr")
 
 
 @app.route("/settings/backups", methods=["POST"])

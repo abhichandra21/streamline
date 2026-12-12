@@ -14,6 +14,16 @@ Each card shows the rating, genres, where it streams, and links to TMDB and IMDb
 **Mark as watched** moves a title to your archive; **Won't watch** removes it and keeps it out of recommendations.
 **Export CSV** downloads the list.
 
+### Send to Radarr or Sonarr
+
+With a Radarr or Sonarr address and API key saved under **Settings > Keys**, each card gets a **Send to Radarr** button on a film or **Send to Sonarr** on a show.
+It adds the title monitored (every season, for a show) and starts the search.
+The button is filled when the title is not on your streaming services and outlined when it is.
+If the title is already in Radarr or Sonarr, the card says so instead of adding it again. A failure shows its reason on the card with **Try again**.
+A sent title stays on the watchlist until you mark it watched.
+
+Under **Settings > Radarr and Sonarr**, **Test connection** checks the saved address and key and fills in that service's root folders and quality profiles. Pick where each one puts its downloads, or leave it on the first one.
+
 ## Searches
 
 **Searches** keeps your recent searches and Mood Match runs with their results, so you can come back to them.

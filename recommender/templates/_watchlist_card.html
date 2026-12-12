@@ -1,0 +1,103 @@
+  <div id="{{ card_id }}"
+    class="wl-item wl-card"
+    data-type="{{ item.content_type }}"
+    data-title="{{ item.title | lower }}"
+    data-saved="{{ item.saved_at or '' }}"
+    data-rating="{{ item.vote_average }}"
+    data-length="{{ item.length_minutes or 0 }}"
+    data-waiting="{{ item.waiting_days or 0 }}">
+
+    <div class="wl-poster">
+      {% if item.poster %}
+      <img src="{{ item.poster }}" alt="{{ item.title }}" loading="lazy">
+      {% else %}
+      <span class="wl-poster-empty display">{{ item.title[:1] }}</span>
+      {% endif %}
+      <span class="badge {{ 'badge-tv' if item.content_type == 'tv' else 'badge-movie' }} wl-type">{{ item.content_type }}</span>
+      {% if item.vote_average %}
+      <span class="mono wl-score">{{ item.vote_average|rating_label(item.rating_source) }}</span>
+      {% endif %}
+    </div>
+
+    <div class="wl-body">
+      {% if item.tmdb_url %}
+      <a href="{{ item.tmdb_url }}" target="_blank" rel="noopener" class="wl-title-link">
+        <h3 class="wl-title">{{ item.title }}</h3>
+      </a>
+      {% else %}
+      <h3 class="wl-title">{{ item.title }}</h3>
+      {% endif %}
+
+      {% if item.source_query %}
+      <p class="mono wl-source" title="Saved from: {{ item.source_query }}">Saved from: {{ item.source_query }}</p>
+      {% endif %}
+
+      {% if item.length_label %}
+      <p class="mono wl-length">{{ item.length_label }}</p>
+      {% endif %}
+
+      {% if item.genres %}
+      <p class="mono wl-genres">{{ item.genres | join("  ·  ") }}</p>
+      {% endif %}
+
+      <p class="mono wl-where{% if not item.streaming_providers %} wl-where--none{% endif %}">
+        {%- if item.streaming_providers %}{{ item.streaming_providers | join("  ·  ") }}
+        {%- else %}Not on your services{% endif -%}
+      </p>
+
+      {% if item.waiting_label %}
+      <p class="mono wl-waiting{% if item.waiting_days >= 180 %} wl-waiting--stale{% endif %}">{{ item.waiting_label }}</p>
+      {% endif %}
+
+      <div class="wl-links">
+        {% if item.tmdb_url %}<a href="{{ item.tmdb_url }}" target="_blank" rel="noopener" class="mono result-link">TMDB</a>{% endif %}
+        {% if item.imdb_url %}<a href="{{ item.imdb_url }}" target="_blank" rel="noopener" class="mono result-link">IMDB</a>{% endif %}
+      </div>
+
+      {% set arr_name = 'Radarr' if item.content_type == 'movie' else 'Sonarr' %}
+      {% if send %}
+      <p class="mono wl-send-status wl-send-status--{{ send.kind }}" role="status">
+        {%- if send.kind == 'sent' %}&check; Sent to {{ arr_name }}. Searching now.
+        {%- elif send.kind == 'exists' %}Already in {{ arr_name }}.
+        {%- else %}{{ send.message }}{% endif -%}
+        {% if send.open_url %} <a href="{{ send.open_url }}" target="_blank" rel="noopener">Open in {{ arr_name }}</a>{% endif %}
+      </p>
+      {% endif %}
+
+      <div class="wl-actions">
+        {% if arr_enabled and arr_enabled[item.content_type] and not (send and send.kind in ('sent', 'exists')) %}
+        <form hx-post="/watchlist/send" hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="find button" style="margin:0; display:inline;">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="card_id" value="{{ card_id }}">
+          <input type="hidden" name="title" value="{{ item.title }}">
+          <input type="hidden" name="content_type" value="{{ item.content_type }}">
+          {% if item.tmdb_id %}<input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">{% endif %}
+          <button type="submit" class="wl-btn wl-btn--send{% if not item.streaming_providers %} is-primary{% endif %}">
+            <span class="wl-send-idle">{{ 'Try again' if send else 'Send to ' ~ arr_name }}</span><span class="wl-send-busy">Sending...</span>
+          </button>
+        </form>
+        {% endif %}
+        <form hx-post="/watchlist/watched" hx-target="#{{ card_id }}" hx-swap="outerHTML" style="margin:0; display:inline;">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="title" value="{{ item.title }}">
+          <input type="hidden" name="content_type" value="{{ item.content_type }}">
+          {% if item.tmdb_id %}<input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">{% endif %}
+          <button type="submit" class="wl-btn wl-btn--watched">Mark as watched</button>
+        </form>
+        <form hx-post="/watchlist/dismiss" hx-target="#{{ card_id }}" hx-swap="outerHTML" style="margin:0; display:inline;">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="title" value="{{ item.title }}">
+          <input type="hidden" name="content_type" value="{{ item.content_type }}">
+          {% if item.tmdb_id %}<input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">{% endif %}
+          <button type="submit" class="wl-btn wl-btn--dismiss">Won't watch</button>
+        </form>
+        <form hx-post="/watchlist/remove" hx-target="#{{ card_id }}" hx-swap="outerHTML" style="margin:0; display:inline;">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="title" value="{{ item.title }}">
+          <input type="hidden" name="content_type" value="{{ item.content_type }}">
+          {% if item.tmdb_id %}<input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">{% endif %}
+          <button type="submit" class="wl-btn wl-btn--remove" title="Remove">&times;</button>
+        </form>
+      </div>
+    </div>
+  </div>

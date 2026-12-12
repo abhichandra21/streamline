@@ -545,6 +545,25 @@
     .wl-btn--remove { border: none; color: var(--muted); padding: 3px 6px; }
     .wl-btn--remove:hover { color: var(--text); }
 
+    /* Send to Radarr / Sonarr: takes the card's type colour, like its badge */
+    .wl-card[data-type="movie"] { --send: var(--lavender); }
+    .wl-card[data-type="tv"]    { --send: var(--teal); }
+    .wl-btn--send { border: 1px solid var(--send); color: var(--send); }
+    .wl-btn--send:hover { background: color-mix(in srgb, var(--send) 14%, transparent); }
+    .wl-btn--send.is-primary { background: var(--send); color: var(--bg); }
+    .wl-btn--send.is-primary:hover { filter: brightness(1.1); }
+    .wl-btn--send:disabled { cursor: progress; opacity: 0.7; }
+    .wl-send-busy { display: none; }
+    .htmx-request .wl-send-idle { display: none; }
+    .htmx-request .wl-send-busy { display: inline; }
+    .wl-send-status { font-size: 0.58rem; color: var(--yours); margin: 0 0 0.4rem; }
+    .wl-send-status a { color: inherit; text-underline-offset: 2px; }
+    .wl-send-status--exists { color: var(--muted); }
+    .wl-send-status--error { color: var(--accent); }
+    .arr-test { font-size: 0.6rem; margin: 0 0 0.6rem; color: var(--muted); }
+    .arr-test--ok { color: var(--yours); }
+    .arr-test--error { color: var(--accent); }
+
     /* Nav count badge */
     .nav-badge {
       font-family: 'JetBrains Mono', monospace;
