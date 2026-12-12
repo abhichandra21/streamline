@@ -5,6 +5,7 @@
 
 {% set settings_sections = ([('get-started', 'Get started')] if not is_set_up else []) + [
   ('keys', 'Keys'),
+  ('arr', 'Radarr and Sonarr'),
   ('backups', 'Backups'),
   ('llm-provider', 'LLM provider'),
   ('recommendations', 'Recommendations'),
@@ -197,8 +198,10 @@
         ('Data sources', ['TMDB_API_KEY', 'TVDB_API_KEY']),
         ('AI providers', ['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY']),
         ('Plex', ['PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN']),
+        ('Radarr', ['RADARR_URL', 'RADARR_API_KEY']),
+        ('Sonarr', ['SONARR_URL', 'SONARR_API_KEY']),
       ] %}
-      {% set grouped_names = ['TMDB_API_KEY', 'TVDB_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN'] %}
+      {% set grouped_names = ['TMDB_API_KEY', 'TVDB_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN', 'RADARR_URL', 'RADARR_API_KEY', 'SONARR_URL', 'SONARR_API_KEY'] %}
       {% set other_keys = keys | rejectattr('name', 'in', grouped_names) | list %}
       {% if other_keys %}{% set key_groups = key_groups + [('Other', other_keys | map(attribute='name') | list)] %}{% endif %}
 
@@ -233,7 +236,7 @@
               class="form-input"
               autocomplete="off"
               spellcheck="false"
-              placeholder="{% if k.secret %}{{ 'Paste a new key, or leave blank to keep it' if k.source else 'Paste a key' }}{% else %}{{ 'New URL, or leave blank to keep it' if k.source else 'http://192.168.1.10:32400' }}{% endif %}"
+              placeholder="{% if k.secret %}{{ 'Paste a new key, or leave blank to keep it' if k.source else 'Paste a key' }}{% else %}{{ 'New URL, or leave blank to keep it' if k.source else ('http://192.168.1.10:7878' if k.name == 'RADARR_URL' else 'http://192.168.1.10:8989' if k.name == 'SONARR_URL' else 'http://192.168.1.10:32400') }}{% endif %}"
             >
             {% if k.secret %}
               <button type="button" class="mono key-reveal" data-reveal="key_{{ k.name }}" aria-pressed="false" aria-controls="key_{{ k.name }}" aria-label="Show {{ k.label }} as you type">Show</button>
@@ -258,6 +261,40 @@
       <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin-top:1.25rem;">
         <button type="submit" class="btn-primary" style="padding:0.6rem 1.6rem;">Save keys</button>
         <span class="mono" style="font-size:0.58rem; color:var(--muted);">Saves only the keys. The settings below have their own Save button.</span>
+      </div>
+    </fieldset>
+  </form>
+</section>
+
+<!-- ═══════ RADARR AND SONARR (its own form) ═══════ -->
+<section id="arr" class="keys-section settings-section">
+  {% if arr_saved %}
+  <div style="padding:0.75rem 1.25rem; background:rgba(163,207,98,0.1); border:1px solid rgba(163,207,98,0.25); border-radius:6px; margin-bottom:1rem; font-size:0.85rem; color:var(--yours);">
+    Saved.{% if reload_deferred %} The new destinations apply once the current background jobs finish. Wait until then before sending titles.{% endif %}
+  </div>
+  {% endif %}
+  <form method="post" action="/settings/arr">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <fieldset style="border:1px solid var(--border); border-radius:6px; padding:1.25rem; background:var(--surface);">
+      <legend class="mono" style="font-size:0.62rem; letter-spacing:0.12em; text-transform:uppercase; color:var(--accent); padding:0 0.5rem;">Radarr and Sonarr</legend>
+      <p class="section-intro">The watchlist's Send button adds a film to Radarr and a show to Sonarr, monitored, and starts the search. Save the address and API key under Keys first, then test the connection to pick where each one puts its downloads. Left on the first one, a service uses its own first root folder and quality profile.</p>
+      {% for a in arr_services %}
+      <div class="key-group">
+        <span class="mono key-group-label">{{ a.label }}</span>
+        {% with service=a.service, label=a.label, root_folders=a.root_folders, profiles=a.profiles,
+                selected_folder=a.selected_folder, selected_profile=a.selected_profile, message=a.message, ok=a.ok %}
+          {% include "_arr_choices.html" %}
+        {% endwith %}
+        <div style="display:flex; gap:0.75rem; align-items:center; margin-top:0.5rem;">
+          <button type="button" class="btn-ghost" style="padding:0.4rem 0.9rem;"
+            hx-post="/settings/arr/test" hx-vals='{"service": "{{ a.service }}", "_csrf_token": "{{ csrf_token }}"}'
+            hx-target="#arr-{{ a.service }}-choices" hx-swap="outerHTML">Test connection</button>
+        </div>
+      </div>
+      {% endfor %}
+      <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin-top:1.25rem;">
+        <button type="submit" class="btn-primary" style="padding:0.6rem 1.6rem;">Save</button>
+        <span class="mono" style="font-size:0.58rem; color:var(--muted);">Saves only these choices. The keys above have their own Save button.</span>
       </div>
     </fieldset>
   </form>

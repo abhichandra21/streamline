@@ -1267,6 +1267,35 @@ class TestSettingsKeys:
         assert "environment-secret" not in html
 
 
+class TestSettingsArrPage:
+    def test_full_page_renders_each_services_saved_pickers(self, client, monkeypatch):
+        destinations = {
+            "radarr": {"root_folder": "/movies", "quality_profile": "Movie HD"},
+            "sonarr": {"root_folder": "/shows", "quality_profile": "TV HD"},
+        }
+        monkeypatch.setattr(web.config, "ARR_SETTINGS", destinations)
+
+        response = client.get("/settings")
+
+        assert response.status_code == 200
+        html = response.get_data(as_text=True)
+        for service, settings in destinations.items():
+            assert html.count(f'id="arr-{service}-choices"') == 1
+            assert f'hx-target="#arr-{service}-choices"' in html
+            for field, value in settings.items():
+                picker = html.split(f'name="{service}_{field}"', 1)[1].split("</select>", 1)[0]
+                assert f'<option value="{value}" selected>' in picker
+
+    def test_save_reports_a_deferred_reload(self, client, monkeypatch):
+        monkeypatch.setattr(web, "_save_config_yaml", MagicMock())
+        monkeypatch.setattr(web, "_reload_app_config", lambda: False)
+
+        response = client.post("/settings/arr", data=_csrf_form(), follow_redirects=True)
+
+        assert response.status_code == 200
+        assert "The new destinations apply once the current background jobs finish." in response.get_data(as_text=True)
+
+
 # ── Watch-history exports and other fields on the Settings page ───────────────
 
 class TestSettingsExports:

@@ -1,0 +1,17 @@
+<div id="arr-{{ service }}-choices">
+  {% if message %}<p class="mono arr-test arr-test--{{ 'ok' if ok else 'error' }}" role="status">{{ message }}</p>{% endif %}
+  <div class="form-row">
+    <label class="form-label" for="arr_{{ service }}_root_folder">Root folder</label>
+    <select id="arr_{{ service }}_root_folder" name="{{ service }}_root_folder" class="form-input">
+      <option value="">The first one in {{ label }}</option>
+      {% for folder in root_folders %}<option value="{{ folder }}"{% if folder == selected_folder %} selected{% endif %}>{{ folder }}</option>{% endfor %}
+    </select>
+  </div>
+  <div class="form-row">
+    <label class="form-label" for="arr_{{ service }}_quality_profile">Quality profile</label>
+    <select id="arr_{{ service }}_quality_profile" name="{{ service }}_quality_profile" class="form-input">
+      <option value="">The first one in {{ label }}</option>
+      {% for profile in profiles %}<option value="{{ profile }}"{% if profile == selected_profile %} selected{% endif %}>{{ profile }}</option>{% endfor %}
+    </select>
+  </div>
+</div>

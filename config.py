@@ -108,6 +108,7 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", _cfg.get("log_level", "WARNING")).upper(
 SETTINGS_KEY_NAMES = (
     "TMDB_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY",
     "TVDB_API_KEY", "PLEX_URL", "PLEX_TOKEN", "PLEX_WEBHOOK_TOKEN",
+    "RADARR_URL", "RADARR_API_KEY", "SONARR_URL", "SONARR_API_KEY",
 )
 KEYS_PATH = DATA_DIR / "keys.env"
 
@@ -144,6 +145,11 @@ PLEX_URL = _secret("PLEX_URL")
 PLEX_TOKEN = _secret("PLEX_TOKEN")
 # TheTVDB: followed shows' release times on On Deck (see recommender/tvdb.py).
 TVDB_API_KEY = _secret("TVDB_API_KEY")
+# Radarr and Sonarr: the watchlist's "Send to" button (see recommender/arr.py).
+RADARR_URL = _secret("RADARR_URL")
+RADARR_API_KEY = _secret("RADARR_API_KEY")
+SONARR_URL = _secret("SONARR_URL")
+SONARR_API_KEY = _secret("SONARR_API_KEY")
 
 LLM_DEFAULT_API_KEY_ENVS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
@@ -248,6 +254,9 @@ WIZARD_MAX_TOKENS = int(_wizard.get("max_tokens", 2000))
 # ── Streaming availability ──
 WATCH_REGION = _cfg.get("watch_region", "US")
 STREAMING_PLATFORMS: list[str] = _cfg.get("streaming_platforms", [])
+# Where Radarr and Sonarr put what the watchlist sends them. Blank means the
+# service's first root folder and first quality profile.
+ARR_SETTINGS: dict = _cfg.get("arr") or {}
 
 # ── Data paths ──
 _paths = _cfg.get("platform_paths", {})
