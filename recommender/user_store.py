@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS user_store_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS arr_sends (
+    content_type TEXT NOT NULL CHECK (content_type IN ('tv', 'movie')),
+    tmdb_id      INTEGER NOT NULL,
+    service      TEXT NOT NULL CHECK (service IN ('radarr', 'sonarr')),
+    result       TEXT NOT NULL CHECK (result IN ('sent', 'exists')),
+    open_url     TEXT NOT NULL,
+    sent_at      TEXT NOT NULL,
+    PRIMARY KEY (content_type, tmdb_id)
+);
 """
 
 _INDEXES = """
@@ -799,6 +809,34 @@ def set_meta(db_path: str, key: str, value: str) -> None:
                 "INSERT OR REPLACE INTO user_store_meta (key, value) VALUES (?, ?)",
                 (key, value),
             )
+    finally:
+        conn.close()
+
+
+def record_arr_send(db_path: str, content_type: str, tmdb_id: int, service: str,
+                    result: str, open_url: str, sent_at: str | None = None) -> None:
+    """Remember that a title was handed to Radarr or Sonarr. The first record wins,
+    so the card keeps the date of the send that actually added it."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO arr_sends "
+                "(content_type, tmdb_id, service, result, open_url, sent_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (content_type, tmdb_id, service, result, open_url, sent_at or _now_iso()),
+            )
+    finally:
+        conn.close()
+
+
+def load_arr_sends(db_path: str) -> dict[tuple[str, int], dict]:
+    """Every recorded send, keyed by (content_type, tmdb_id)."""
+    if not Path(db_path).exists():
+        return {}
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute("SELECT * FROM arr_sends").fetchall()
+        return {(r["content_type"], r["tmdb_id"]): dict(r) for r in rows}
     finally:
         conn.close()
 

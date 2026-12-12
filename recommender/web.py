@@ -2709,8 +2709,11 @@ def watchlist_page() -> str:
         ctx = _get_context()
     except Exception:
         ctx = None
+    sends = user_store.load_arr_sends(config.EVENT_DB_PATH)
     for item in items:
         _decorate_saved_item(item, ctx)
+        record = sends.get((item["content_type"], item["tmdb_id"]))
+        item["send"] = _recorded_send(record) if record else None
     return render_template("watchlist.html", items=items, arr_enabled=_arr_enabled())
 
 
@@ -2853,6 +2856,15 @@ def _arr_destination(content_type: str) -> tuple[str, str]:
     return saved.get("root_folder") or "", saved.get("quality_profile") or ""
 
 
+def _recorded_send(record: dict) -> dict:
+    """A saved send as the card shows it after a reload: what happened and on which day."""
+    try:
+        sent_on = datetime.fromisoformat(record["sent_at"]).astimezone().strftime("%b %-d")
+    except (TypeError, ValueError):
+        sent_on = ""
+    return {"kind": record["result"], "message": "", "open_url": record["open_url"], "sent_on": sent_on}
+
+
 @app.route("/watchlist/send", methods=["POST"])
 def watchlist_send() -> str:
     """Add a watchlist title to Radarr or Sonarr and redraw its card with what happened."""
@@ -2892,7 +2904,11 @@ def watchlist_send() -> str:
                 if not tvdb_id:
                     raise arr.ArrError(f"TMDB has no TheTVDB ID for {item['title']}, which Sonarr needs.")
                 result = client.add_series(item["title"], tvdb_id, root_folder, quality_profile)
-            send = {"kind": "exists" if result.already_there else "sent", "message": "", "open_url": result.open_url}
+            kind = "exists" if result.already_there else "sent"
+            user_store.record_arr_send(config.EVENT_DB_PATH, ct, tmdb_id, client.name.lower(),
+                                       kind, result.open_url)
+            log.info("Send to %s for %s (%s %s): %s", client.name, item["title"], ct, tmdb_id, kind)
+            send = {"kind": kind, "message": "", "open_url": result.open_url}
         except arr.ArrError as exc:
             log.warning("Send to %s failed for %s: %s", client.name, item["title"], exc)
             send = {"kind": "error", "message": str(exc), "open_url": ""}

@@ -20,6 +20,7 @@ With a Radarr or Sonarr address and API key saved under **Settings > Keys**, eac
 It adds the title monitored (every season, for a show) and starts the search.
 The button is filled when the title is not on your streaming services and outlined when it is.
 If the title is already in Radarr or Sonarr, the card says so instead of adding it again. A failure shows its reason on the card with **Try again**.
+The card remembers the send: after a reload it says, for example, "Sent to Radarr on Dec 12" with a link to the title there, and has no Send button.
 A sent title stays on the watchlist until you mark it watched.
 
 Under **Settings > Radarr and Sonarr**, **Test connection** checks the saved address and key and fills in that service's root folders and quality profiles. Pick where each one puts its downloads, or leave it on the first one.

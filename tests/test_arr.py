@@ -202,6 +202,61 @@ class TestWatchlistSend:
         assert "Send to Sonarr" not in html
 
 
+class TestRecordedSends:
+    def test_a_send_still_shows_after_a_reload(self, client):
+        with patch.object(arr.ArrClient, "add_movie",
+                          return_value=arr.ArrResult(False, "http://radarr:7878/movie/949")):
+            _send(client)
+
+        html = client.get("/watchlist").get_data(as_text=True)
+
+        assert "Sent to Radarr on " in html
+        assert 'href="http://radarr:7878/movie/949"' in html
+        assert 'hx-post="/watchlist/send"' not in html
+
+    def test_already_there_is_recorded_too(self, client):
+        with patch.object(arr.ArrClient, "add_movie",
+                          return_value=arr.ArrResult(True, "http://radarr:7878/movie/949")):
+            _send(client)
+
+        html = client.get("/watchlist").get_data(as_text=True)
+
+        assert "Already in Radarr on " in html
+        assert 'hx-post="/watchlist/send"' not in html
+
+    def test_a_failed_send_is_not_recorded(self, client):
+        with patch.object(arr.ArrClient, "add_movie", side_effect=arr.ArrError("Radarr refused it: boom")):
+            _send(client)
+
+        html = client.get("/watchlist").get_data(as_text=True)
+
+        assert "Send to Radarr" in html
+        assert "Sent to Radarr" not in html
+
+    def test_the_first_send_keeps_its_date(self, tmp_path):
+        from recommender.user_store import init_db, load_arr_sends, record_arr_send
+
+        db = str(tmp_path / "sends.db")
+        init_db(db)
+        record_arr_send(db, "movie", 949, "radarr", "sent", "http://r/movie/949", "2026-12-12T06:39:20+00:00")
+        record_arr_send(db, "movie", 949, "radarr", "exists", "http://r/movie/949", "2026-12-13T06:00:00+00:00")
+
+        record = load_arr_sends(db)[("movie", 949)]
+        assert record["result"] == "sent"
+        assert record["sent_at"] == "2026-12-12T06:39:20+00:00"
+
+    def test_the_card_shows_the_local_day(self, monkeypatch):
+        monkeypatch.setenv("TZ", "America/Chicago")
+        import time
+        time.tzset()
+        try:
+            send = web._recorded_send({"result": "sent", "open_url": "u", "sent_at": "2026-12-12T03:00:00+00:00"})
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+        assert send["sent_on"] == "Dec 11"
+
+
 class TestSettingsArr:
     def test_test_connection_fills_the_pickers(self, client):
         with patch.object(arr.ArrClient, "status", return_value={"version": "5.2"}), \

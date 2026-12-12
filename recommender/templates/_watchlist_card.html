@@ -57,7 +57,9 @@
       {% set arr_name = 'Radarr' if item.content_type == 'movie' else 'Sonarr' %}
       {% if send %}
       <p class="mono wl-send-status wl-send-status--{{ send.kind }}" role="status">
-        {%- if send.kind == 'sent' %}&check; Sent to {{ arr_name }}. Searching now.
+        {%- if send.kind == 'sent' and send.sent_on %}&check; Sent to {{ arr_name }} on {{ send.sent_on }}.
+        {%- elif send.kind == 'sent' %}&check; Sent to {{ arr_name }}. Searching now.
+        {%- elif send.kind == 'exists' and send.sent_on %}Already in {{ arr_name }} on {{ send.sent_on }}.
         {%- elif send.kind == 'exists' %}Already in {{ arr_name }}.
         {%- else %}{{ send.message }}{% endif -%}
         {% if send.open_url %} <a href="{{ send.open_url }}" target="_blank" rel="noopener">Open in {{ arr_name }}</a>{% endif %}
