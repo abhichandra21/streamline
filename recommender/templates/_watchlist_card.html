@@ -65,13 +65,13 @@
       {% endif %}
 
       <div class="wl-actions">
-        {% if arr_enabled and arr_enabled[item.content_type] and not (send and send.kind in ('sent', 'exists')) %}
+        {% if item.tmdb_id and arr_enabled and arr_enabled[item.content_type] and not (send and send.kind in ('sent', 'exists')) %}
         <form hx-post="/watchlist/send" hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="find button" style="margin:0; display:inline;">
           <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="card_id" value="{{ card_id }}">
           <input type="hidden" name="title" value="{{ item.title }}">
           <input type="hidden" name="content_type" value="{{ item.content_type }}">
-          {% if item.tmdb_id %}<input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">{% endif %}
+          <input type="hidden" name="tmdb_id" value="{{ item.tmdb_id }}">
           <button type="submit" class="wl-btn wl-btn--send{% if not item.streaming_providers %} is-primary{% endif %}">
             <span class="wl-send-idle">{{ 'Try again' if send else 'Send to ' ~ arr_name }}</span><span class="wl-send-busy">Sending...</span>
           </button>

@@ -261,6 +261,10 @@ function toggleAddForm() {
 
 let _filter = 'all';
 
+document.getElementById('wl-list')?.addEventListener('htmx:afterSwap', (event) => {
+  if (event.target.matches('.wl-item')) _apply();
+});
+
 function setFilter(type) {
   _filter = type;
   document.querySelectorAll('.wl-pill').forEach(p =>

@@ -161,6 +161,41 @@ class TestWatchlistSend:
         html = _send(client, content_type="tv", tmdb_id="1").get_data(as_text=True)
         assert html == "Not on the watchlist"
 
+    @pytest.mark.parametrize(("lookup_error", "message"), [
+        (requests.ConnectionError("offline"), "TMDB lookup failed."),
+        (requests.HTTPError("rate limited"), "TMDB lookup failed."),
+        (None, "TMDB has no TheTVDB ID"),
+    ])
+    def test_sonarr_lookup_errors_keep_a_retry_button(self, client, monkeypatch, lookup_error, message):
+        from recommender.user_store import save_title
+
+        save_title(web.config.EVENT_DB_PATH, "Example Show", "tv", tmdb_id=1)
+        monkeypatch.setattr(web.config, "SONARR_URL", "http://sonarr:8989")
+        monkeypatch.setattr(web.config, "SONARR_API_KEY", "key")
+        ctx = MagicMock()
+        ctx.tmdb_client.get_cached_by_id.return_value = None
+        ctx.tmdb_client.fetch_tv_external_ids = MagicMock(return_value={}, side_effect=lookup_error)
+        monkeypatch.setattr(web, "_get_context", lambda: ctx)
+        monkeypatch.setattr(web.config, "TMDB_API_KEY", "")
+
+        with patch.object(arr.ArrClient, "add_series") as add_series:
+            response = _send(client, title="Example Show", content_type="tv", tmdb_id="1")
+        add_series.assert_not_called()
+        assert response.status_code == 200
+        html = response.get_data(as_text=True)
+        assert message in html
+        assert "Try again" in html
+
+    def test_watchlist_card_without_tmdb_id_hides_send(self, client):
+        from recommender.user_store import save_title
+
+        save_title(web.config.EVENT_DB_PATH, "Unmatched Film", "movie")
+
+        html = client.get("/watchlist").get_data(as_text=True)
+
+        assert "Unmatched Film" in html
+        assert html.count('hx-post="/watchlist/send"') == 1
+
     def test_watchlist_page_shows_button_only_for_configured_service(self, client):
         html = client.get("/watchlist").get_data(as_text=True)
         assert "Send to Radarr" in html

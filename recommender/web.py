@@ -2882,7 +2882,13 @@ def watchlist_send() -> str:
             if ct == "movie":
                 result = client.add_movie(item["title"], tmdb_id, root_folder, quality_profile)
             else:
-                tvdb_id = (ctx.tmdb_client.fetch_tv_external_ids(tmdb_id) or {}).get("tvdb_id") if ctx else None
+                if ctx is None:
+                    raise arr.ArrError("TMDB lookup is unavailable. Check your TMDB settings and try again.")
+                try:
+                    external_ids = ctx.tmdb_client.fetch_tv_external_ids(tmdb_id)
+                except requests.RequestException as exc:
+                    raise arr.ArrError("TMDB lookup failed. Try again in a moment.") from exc
+                tvdb_id = (external_ids or {}).get("tvdb_id")
                 if not tvdb_id:
                     raise arr.ArrError(f"TMDB has no TheTVDB ID for {item['title']}, which Sonarr needs.")
                 result = client.add_series(item["title"], tvdb_id, root_folder, quality_profile)
@@ -3729,8 +3735,11 @@ def settings_arr_save() -> Response:
         for service, _label, _ct in _ARR_SERVICES
     }
     _save_config_yaml({"arr": chosen})
-    _reload_app_config()
-    return redirect(url_for("settings_page", arr_saved="1") + "#arr")
+    reload_applied = _reload_app_config()
+    return redirect(url_for(
+        "settings_page", arr_saved="1",
+        reload_deferred="0" if reload_applied else "1",
+    ) + "#arr")
 
 
 @app.route("/settings/backups", methods=["POST"])

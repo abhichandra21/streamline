@@ -270,7 +270,7 @@
 <section id="arr" class="keys-section settings-section">
   {% if arr_saved %}
   <div style="padding:0.75rem 1.25rem; background:rgba(163,207,98,0.1); border:1px solid rgba(163,207,98,0.25); border-radius:6px; margin-bottom:1rem; font-size:0.85rem; color:var(--yours);">
-    Saved.
+    Saved.{% if reload_deferred %} The new destinations apply once the current background jobs finish. Wait until then before sending titles.{% endif %}
   </div>
   {% endif %}
   <form method="post" action="/settings/arr">
@@ -281,7 +281,10 @@
       {% for a in arr_services %}
       <div class="key-group">
         <span class="mono key-group-label">{{ a.label }}</span>
-        {% include "_arr_choices.html" %}
+        {% with service=a.service, label=a.label, root_folders=a.root_folders, profiles=a.profiles,
+                selected_folder=a.selected_folder, selected_profile=a.selected_profile, message=a.message, ok=a.ok %}
+          {% include "_arr_choices.html" %}
+        {% endwith %}
         <div style="display:flex; gap:0.75rem; align-items:center; margin-top:0.5rem;">
           <button type="button" class="btn-ghost" style="padding:0.4rem 0.9rem;"
             hx-post="/settings/arr/test" hx-vals='{"service": "{{ a.service }}", "_csrf_token": "{{ csrf_token }}"}'
