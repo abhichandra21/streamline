@@ -55,7 +55,7 @@
 {% if items %}
 <div id="wl-list" class="wl-grid">
   {% for item in items %}
-  {% with card_id = "wl-item-" ~ loop.index %}{% include "_watchlist_card.html" %}{% endwith %}
+  {% with card_id = "wl-item-" ~ loop.index, send = item.send %}{% include "_watchlist_card.html" %}{% endwith %}
   {% endfor %}
 </div>
 
