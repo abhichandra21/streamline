@@ -299,7 +299,8 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             "rating_source": r.rating_source,
             "genres": r.genres[:3],
             "explanation": r.explanation,
-            "streaming_providers": _consolidate_providers(r.streaming_providers)[:4],
+            "streaming_providers": _with_plex(
+                _consolidate_providers(r.streaming_providers)[:4], tmdb_id_val, r.content_type),
             "poster": poster,
             "tmdb_url": tmdb_url,
             "imdb_url": imdb_url,
@@ -975,6 +976,65 @@ def _get_plex_client() -> plex.PlexClient | None:
         return _plex_client
 
 
+PLEX_LIBRARY_MAX_AGE_SECONDS = 600
+PLEX_LIBRARY_RETRY_SECONDS = 60
+
+# The TMDB IDs in the Plex library and the server's name, kept in memory. One
+# gunicorn worker serves every page and the webhook, so this one copy is shared.
+# "ids" is None until a fetch works; "failed_at" holds the time of the last
+# failed fetch.
+_plex_library: dict = {"ids": None, "name": "Plex", "fetched_at": 0.0, "failed_at": None}
+_plex_library_lock = threading.Lock()
+
+
+def _plex_library_ids() -> dict[str, set[int]] | None:
+    """TMDB IDs in the Plex library by content type, or None when unknown.
+
+    Fetches again once the copy is 10 minutes old, and waits 1 minute after a
+    failed fetch. A failed refetch keeps the last good copy.
+    """
+    client = _get_plex_client()
+    if client is None:
+        return None
+    with _plex_library_lock:
+        now = time.monotonic()
+        state = _plex_library
+        if state["ids"] is not None and now - state["fetched_at"] < PLEX_LIBRARY_MAX_AGE_SECONDS:
+            return state["ids"]
+        if state["failed_at"] is not None and now - state["failed_at"] < PLEX_LIBRARY_RETRY_SECONDS:
+            return state["ids"]
+        try:
+            name = client.server_name()
+            state["ids"] = client.library_tmdb_ids()
+            state["name"] = name
+            state["fetched_at"] = now
+            state["failed_at"] = None
+        except plex.PlexError as exc:
+            log.warning("Failed to read the Plex library: %s", exc)
+            state["failed_at"] = now
+        return state["ids"]
+
+
+def _clear_plex_library() -> None:
+    with _plex_library_lock:
+        _plex_library.update(ids=None, name="Plex", fetched_at=0.0, failed_at=None)
+
+
+def _with_plex(providers: list[str], tmdb_id: int | None, content_type: str | None) -> list[str]:
+    """Put the Plex server's name first when the title is in its library, within the four slots.
+
+    The name is the server's own, so it never collides with TMDB's separate
+    "Plex" streaming service, which stays in the list as its own entry.
+    """
+    if not (tmdb_id and content_type):
+        return providers
+    ids = _plex_library_ids()
+    if ids is None or tmdb_id not in ids.get(content_type, ()):
+        return providers
+    label = _plex_library["name"]
+    return [label] + [name for name in providers if name != label][:3]
+
+
 @app.route(PLEX_WEBHOOK_PATH, methods=["POST"])
 def plex_webhook() -> Response | tuple:
     if not _plex_webhook_token_valid():
@@ -992,6 +1052,8 @@ def plex_webhook() -> Response | tuple:
     except sqlite3.Error:
         log.exception("Failed to save a Plex play")
         return "Failed to save the play", 500
+    if payload.get("event") == plex.LIBRARY_NEW_EVENT:
+        _clear_plex_library()
     return jsonify(result)
 
 
@@ -2481,7 +2543,8 @@ def title_detail(tmdb_id: int) -> str:
         meta=meta, description=description, overview=overview,
         tmdb_id=tmdb_id, ct=ct, poster=poster, user_state=state,
         tracking=_title_tracking_state(tmdb_id, ct),
-        streaming_providers=_streaming_providers(tmdb_id, ct, ctx.tmdb_client) if meta else [],
+        streaming_providers=_with_plex(
+            _streaming_providers(tmdb_id, ct, ctx.tmdb_client), tmdb_id, ct) if meta else [],
     )
 
 
@@ -2676,6 +2739,7 @@ def _decorate_saved_item(item: dict, ctx) -> None:
         except Exception:
             meta = None
     if meta is None:
+        item["streaming_providers"] = _with_plex([], tmdb_id, ct)
         return
     attach_imdb_ratings([meta], tmdb)
     item["vote_average"] = meta.rating or 0.0
@@ -2698,6 +2762,7 @@ def _decorate_saved_item(item: dict, ctx) -> None:
                 tmdb_id, ct, config.WATCH_REGION, config.PROVIDERS_CACHE_DIR))[:4]
     except Exception:
         item["streaming_providers"] = []
+    item["streaming_providers"] = _with_plex(item["streaming_providers"], tmdb_id, ct)
 
 
 @app.route("/watchlist")
