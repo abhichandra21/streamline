@@ -141,6 +141,21 @@ def test_a_server_without_a_name_is_labelled_plex(library, monkeypatch):
     fake.name = "Plex"
 
     assert web._with_plex(["Plex", "Netflix"], 101, "movie") == ["Plex", "Netflix"]
+    assert web._with_plex(["Netflix"], 101, "movie") == ["Plex", "Netflix"]
+
+
+def test_a_renamed_server_shows_its_new_name_after_the_refresh(library):
+    fake, clock = library
+    web._plex_library_ids()
+    assert web._with_plex(["Netflix"], 101, "movie") == ["Metroplex", "Netflix"]
+
+    fake.name = "Metroplex 2"
+    clock[0] += 599
+    assert web._with_plex(["Netflix"], 101, "movie") == ["Metroplex", "Netflix"]
+
+    clock[0] += 2
+    web._plex_library_ids()
+    assert web._with_plex(["Netflix"], 101, "movie") == ["Metroplex 2", "Netflix"]
 
 
 @pytest.fixture
