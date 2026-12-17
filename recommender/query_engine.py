@@ -101,6 +101,12 @@ def _on_platforms(provider_names: list[str] | None, requested_brands: list[str])
     return any(_canonical_provider(n) in requested_brands for n in (provider_names or []))
 
 
+def _requested_platform_brands(platforms: list[str] | None) -> list[str]:
+    """Map requested platform names (from the query or config) to brand labels."""
+    return [_canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
+            for p in (platforms or config.STREAMING_PLATFORMS)]
+
+
 MIN_QUERY_MATCH_SCORE = 0.6
 
 
@@ -370,6 +376,7 @@ def rank_candidates(
     top_n: int = 1,
     context_note: str | None = None,
     feedback_block: str = "",
+    relax_platform: bool = False,
 ) -> list[Recommendation]:
     """Rank candidates against taste profile."""
     log.debug("Ranking %d candidates for query: %r (top_n=%d)", len(candidates), query, top_n)
@@ -385,6 +392,15 @@ def rank_candidates(
         for i, c in enumerate(candidates)
     )
     log.debug("Candidate list sent to ranker:\n%s", cands_str)
+
+    # On the fallback pass the query still names the service; say that
+    # availability does not count against fit, or the model drops the
+    # off-platform titles the fallback needs.
+    platform_rule = (
+        '- Streaming availability does not count against fit in this pass: the '
+        'requested services came up empty. Do not reject or omit a title because '
+        'it is on another service; check every other part of the query as usual.\n'
+        if relax_platform else '')
 
     prompt = (
         'Pick the best picks for this user. The query decides what belongs; '
@@ -405,7 +421,12 @@ def rank_candidates(
         '- One pick that misses the request costs more trust than a shorter list. '
         'Check every part of the query (genre, mood, pace, who it is for, type, era). '
         'If you would have to qualify the explanation, as in "only partly a spy show", '
-        '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n\n'
+        '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n'
+        + platform_rule +
+        '- Name a title as one this user likes or has watched only when the taste profile '
+        'or the feedback above states it as liked; a title under "Less like this" is one '
+        'they disliked, not evidence they like it. Otherwise describe the taste without '
+        'naming titles.\n\n'
         'Return ONLY valid JSON: a list of objects with fields:\n'
         '- id: integer (the candidate\'s number from the list above)\n'
         '- title: string (exact title from candidates)\n'
@@ -1012,8 +1033,10 @@ def ask(
     # Source 2: LLM suggestions (semantic, taste-aware — always runs)
     suggestion_keys: set[tuple[str, int]] = set()   # taste-aware picks to protect from the trim
     suggested_titles: set[str] = set()   # every title the LLM named, kept or filtered out
+    requested_platforms = _requested_platform_brands(intent.platforms)
 
-    def _add_suggestions(already_seen: list[str] | None = None) -> bool:
+    def _add_suggestions(already_seen: list[str] | None = None,
+                         restrict_platforms: bool = True) -> bool:
         """Add LLM suggestions. Returns True if the LLM named any title."""
         log.debug("Fetching LLM suggestions for semantic coverage (similar_to=%s)", intent.similar_to)
         suggestions = _generate_suggestions(query, profile_for_prompt, ctx.llm,
@@ -1022,7 +1045,11 @@ def ask(
                                              context_note=context_note,
                                              feedback_block=feedback_block,
                                              year_from=effective_year_from,
-                                             year_to=intent.year_to)
+                                             year_to=intent.year_to,
+                                             platforms=requested_platforms if restrict_platforms else None,
+                                             region=ctx.watch_region,
+                                             relax_platform=not restrict_platforms
+                                             and bool(requested_platforms))
         log.debug("LLM suggested %d titles: %s", len(suggestions), suggestions)
         suggested_titles.update(suggestions)
         suggestion_count = 0
@@ -1067,11 +1094,14 @@ def ask(
         candidates = [c for c in candidates if c.rating >= config.MIN_RATING]
 
     def _rank_pool(candidates: list[TmdbMetadata], context_note: str | None,
-                   first_round: bool = True, platform_first: bool = True) -> list[Recommendation]:
+                   first_round: bool = True, platform_first: bool = True,
+                   allow_platform_fallback: bool = False) -> list[Recommendation]:
         """Runtime-filter, trim, enrich, rank, and platform-filter one pool of candidates.
 
         Only the first round may relax the runtime limit or the platform filter;
         a refill must not sneak in titles the request rules out.
+        The exception is the unrestricted suggestion pass after a platform search
+        came back empty: its picks fall back like the first round's.
         """
         pool, pool_note = candidates, context_note   # for the unfiltered retry below
         # Runtime is a hard filter when known, applied once over the whole pool so a
@@ -1098,10 +1128,11 @@ def ask(
         # every ranked slot, leaving nothing on the service the user asked for.
         # Compared by brand, since TMDB lists tiers and resells under several
         # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
-        requested_platforms = [
-            _canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
-            for p in (intent.platforms or config.STREAMING_PLATFORMS)
-        ]
+        # A ranking whose pool holds nothing on the requested services is the
+        # fallback ranking: say availability does not count against fit, or the
+        # ranker rejects the very titles the alternatives need.
+        fallback_ranking = bool(requested_platforms) and (
+            allow_platform_fallback or not platform_first)
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1112,9 +1143,13 @@ def ask(
                            if _on_platforms(names, requested_platforms)]
             log.debug("On requested platforms %s: %d of %d candidates",
                       requested_platforms, len(on_platform), len(candidates))
+            if not on_platform:
+                # Nothing on the services in this pool: this ranking feeds the
+                # unfiltered fallback below.
+                fallback_ranking = True
             # The first round keeps the whole pool when nothing is on the
             # platforms, so the unfiltered fallback below still has results.
-            if on_platform or not first_round:
+            if on_platform or not (first_round or allow_platform_fallback):
                 narrowed = len(on_platform) < len(candidates)
                 candidates = on_platform
 
@@ -1159,7 +1194,8 @@ def ask(
             rank_size = max(intent.top_n * 3, 15) if requested_platforms else intent.top_n
             results = rank_candidates(query, profile_for_prompt, candidates, enrichments,
                                       ctx.llm, rank_size, context_note=context_note,
-                                      feedback_block=feedback_block)
+                                      feedback_block=feedback_block,
+                                      relax_platform=fallback_ranking)
 
             annotated = []
             unfiltered = []
@@ -1181,12 +1217,13 @@ def ask(
 
             # Nothing on the platforms survived ranking: rank the whole pool once
             # more, so the unfiltered fallback still has off-platform picks to show.
-            if first_round and not annotated and narrowed:
+            if (first_round or allow_platform_fallback) and not annotated and narrowed:
                 log.debug("No on-platform pick survived ranking; ranking the whole pool")
                 return _rank_pool(pool, pool_note, platform_first=False)
 
             # If platform filter removed everything, fall back to unfiltered results
-            if first_round and not annotated and unfiltered and requested_platforms:
+            if ((first_round or allow_platform_fallback) and not annotated
+                    and unfiltered and requested_platforms):
                 log.debug("Platform filter removed all results — returning unfiltered top %d", intent.top_n)
                 annotated = unfiltered[:intent.top_n]
                 # Tell the user these are not on what they asked for.
@@ -1197,10 +1234,20 @@ def ask(
 
         results = rank_candidates(query, profile_for_prompt, candidates, enrichments,
                                   ctx.llm, intent.top_n, context_note=context_note,
-                                  feedback_block=feedback_block)
+                                  feedback_block=feedback_block,
+                                  relax_platform=fallback_ranking)
         return results
 
     results = _rank_pool(candidates, context_note)
+
+    # Off-service picks wait here, from every round: they must not fill the
+    # count and stop the search for verified on-service matches.
+    fallback_results = [r for r in results if r.not_on_platforms]
+    results = [r for r in results if not r.not_on_platforms]
+
+    # Nothing on the services survived: the next suggestion pass runs
+    # unrestricted, because the alternatives need off-service titles.
+    unrestricted_pass = bool(requested_platforms) and not results
 
     # Ranking, the runtime filter, and the score cutoff can all leave fewer than
     # asked for. Go back for more, a hard-capped couple of times: reach further
@@ -1213,26 +1260,35 @@ def ask(
                   len(results), intent.top_n, round_no)
         before = len(candidates)
         discover_full = _add_discover(_DISCOVER_SIZE * (round_no + 1)) if discover_cts else False
+        rescue = unrestricted_pass
+        unrestricted_pass = False
         suggested_any = _add_suggestions(
-            sorted({c.title for c in candidates} | extra_excludes | suggested_titles)[:_REFILL_SEEN_MAX])
+            sorted({c.title for c in candidates} | extra_excludes | suggested_titles)[:_REFILL_SEEN_MAX],
+            restrict_platforms=not rescue)
         fresh = candidates[before:]
         attach_imdb_ratings(fresh, ctx.tmdb_client)
         if config.MIN_RATING > 0:
             fresh = [c for c in fresh if c.rating >= config.MIN_RATING]
         if fresh:
             seen = {(r.content_type, r.tmdb_id) for r in results}
-            results += [r for r in _rank_pool(fresh, context_note, first_round=False)
+            # Rank with the fallback allowed so off-service titles from any
+            # round can become labeled alternatives once the search is done.
+            new_recs = [r for r in _rank_pool(fresh, context_note, first_round=False,
+                                              allow_platform_fallback=True)
                         if (r.content_type, r.tmdb_id) not in seen]
+            fallback_results += [r for r in new_recs if r.not_on_platforms]
+            results += [r for r in new_recs if not r.not_on_platforms]
             results.sort(key=lambda r: r.score, reverse=True)
             results = results[:intent.top_n]
-        elif not discover_full and not suggested_any:
-            break   # both sources are out of titles; another round would find nothing
+        elif not discover_full and not suggested_any and not rescue:
+            break   # both sources are out of titles; another round would find
+                    # nothing. An empty rescue pass still earns the final
+                    # service-specific round.
 
-    # A refill can add a pick that is on the requested service next to
-    # first-round fallback picks; "nothing on X fit" is then false.
-    if any(not r.not_on_platforms for r in results):
-        for r in results:
-            r.not_on_platforms = []
+    # The labeled alternatives are shown only if the bounded search found
+    # nothing on the requested services.
+    if not results:
+        results = fallback_results[:intent.top_n]
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent
@@ -1249,6 +1305,9 @@ def _generate_suggestions(
     feedback_block: str = "",
     year_from: int | None = None,
     year_to: int | None = None,
+    platforms: list[str] | None = None,
+    region: str = "",
+    relax_platform: bool = False,
 ) -> list[str]:
     """Ask LLM to suggest specific titles based on query and taste profile."""
     seen_ctx = ""
@@ -1259,6 +1318,22 @@ def _generate_suggestions(
         similar_ctx = f'\nThe user specifically wants something like: {", ".join(similar_to)}.\n'
     # Refinements such as "more obscure" arrive here, so the request can override the defaults below.
     note_ctx = f'Notes on the request: {context_note}\n' if context_note else ''
+    # Titles on other services are dropped by the platform filter, so say so up
+    # front rather than let the model fill slots with well-known titles elsewhere.
+    if platforms:
+        names = " or ".join(platforms)
+        region_note = f" in the {region}" if region else ""
+        platform_ctx = (f'Only titles streaming on {names}{region_note} count; '
+                        'titles on other services are removed. ')
+    elif relax_platform:
+        # The query still names the service, so say availability does not
+        # apply, or a compliant model keeps withholding off-platform titles.
+        platform_ctx = ('The streaming services asked for came up empty. Ignore '
+                        'streaming availability for this request and suggest '
+                        'titles from any service; every other part of the '
+                        'request still counts. ')
+    else:
+        platform_ctx = ''
     # Titles outside the years are dropped later, so say so rather than waste slots.
     if year_from and year_to:
         years_ctx = f'Only titles released from {year_from} to {year_to} count. '
@@ -1281,7 +1356,7 @@ def _generate_suggestions(
         'movies, specials, episodes, documentaries about the subject, or anime unless asked. '
         'The user has seen about 2,000 titles including most famous classics, so list more '
         'than you think is needed; anything already seen is removed automatically. '
-        f'{years_ctx}{seen_ctx}\n'
+        f'{platform_ctx}{years_ctx}{seen_ctx}\n'
         'Return ONLY a JSON array of exact title strings.'
     )
     response_text = client.generate(prompt, role="reason", max_tokens=config.TOKENS_SUGGESTIONS,

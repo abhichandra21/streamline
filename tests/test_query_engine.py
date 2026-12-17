@@ -390,6 +390,19 @@ def test_rank_candidates_prompt_allows_fewer_than_top_n():
     assert "Return EXACTLY" not in prompt
 
 
+def test_rank_prompt_limits_liked_title_claims():
+    candidates = [make_meta("Endeavour", tmdb_id=201)]
+    ranked = [{"title": "Endeavour", "explanation": "fits", "score": 0.9}]
+    client = make_mock_llm(json.dumps(ranked))
+
+    rank_candidates("cozy British mystery series", "profile", candidates, {}, client, top_n=1)
+
+    prompt = client.generate.call_args.args[0]
+    assert ("Name a title as one this user likes or has watched only when the taste profile "
+            "or the feedback above states it as liked") in prompt
+    assert 'a title under "Less like this" is one they disliked' in prompt
+
+
 def test_ask_excludes_watched_titles():
     meta_watched = make_meta("Broadchurch", tmdb_id=1)
     meta_new = make_meta("Hinterland", tmdb_id=2)
@@ -1600,7 +1613,7 @@ def test_refill_never_relaxes_the_runtime_limit():
     assert llm.generate.call_count == 4     # no rank call for the refill batch
 
 
-def test_refill_never_falls_back_to_off_platform_titles():
+def test_off_service_picks_from_every_round_wait_as_alternatives():
     a = make_meta("Off A", tmdb_id=1, content_type="movie")
     b = make_meta("Off B", tmdb_id=2, content_type="movie")
     tmdb = MagicMock()
@@ -1614,8 +1627,88 @@ def test_refill_never_falls_back_to_off_platform_titles():
     with patch("recommender.query_engine.enrich_batch", return_value={}):
         results = ask("q", ctx, intent_override=_request_intent(top_n=2, platforms=["Netflix"]))
 
-    # The first round falls back to unfiltered; the refill round keeps nothing off-platform.
-    assert [r.title for r in results] == ["Off A"]
+    # Nothing on Netflix survived, so both rounds' off-service picks come back
+    # as labeled alternatives.
+    assert [r.title for r in results] == ["Off A", "Off B"]
+    assert all(r.not_on_platforms == ["Netflix"] for r in results)
+
+
+def test_empty_platform_search_gets_one_unrestricted_suggestion_pass():
+    hulu_show = make_meta("Hulu Show", tmdb_id=5, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = hulu_show
+    tmdb.get_watch_providers.return_value = ["Hulu"]
+
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if prompt.startswith("A user asked for"):
+            # A compliant model omits off-platform titles when the prompt says so.
+            return "[]" if "Only titles streaming on" in prompt else '["Hulu Show"]'
+        return _ranked("Hulu Show")
+
+    llm = MagicMock()
+    llm.provider = "mock"
+    llm.generate.side_effect = generate
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy series on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    # The unrestricted pass feeds the off-platform fallback instead of returning nothing.
+    assert [r.title for r in results] == ["Hulu Show"]
+    assert results[0].not_on_platforms == ["Netflix"]
+    suggestion_prompts = [p for p in prompts if p.startswith("A user asked for")]
+    # Round 1 restricted, the rescue pass unrestricted, then one more restricted
+    # round before the search gives up and returns the alternative.
+    assert len(suggestion_prompts) == 3
+    assert "Only titles streaming on Netflix" in suggestion_prompts[0]
+    assert "Only titles streaming on" not in suggestion_prompts[1]
+    assert "Ignore streaming availability" in suggestion_prompts[1]
+    assert "Only titles streaming on Netflix" in suggestion_prompts[2]
+
+
+def test_fallback_picks_wait_for_an_on_platform_match():
+    hulu_show = make_meta("Hulu Show", tmdb_id=5, content_type="movie")
+    netflix_show = make_meta("Netflix Show", tmdb_id=6, content_type="movie")
+    tmdb = MagicMock()
+    # Discover finds nothing in the first round; the second refill reaches the Netflix title.
+    tmdb.search_by_filters.side_effect = [[], [], [netflix_show]]
+    tmdb.get_metadata.return_value = hulu_show
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: ["Netflix"] if tmdb_id == 6 else ["Hulu"])
+
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if prompt.startswith("A user asked for"):
+            # A compliant model omits off-platform titles when the prompt says so.
+            return "[]" if "Only titles streaming on" in prompt else '["Hulu Show"]'
+        if "Hulu Show" in prompt:
+            return _ranked("Hulu Show")
+        return _ranked("Netflix Show")
+
+    llm = MagicMock()
+    llm.provider = "mock"
+    llm.generate.side_effect = generate
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy movies on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    # The Hulu title waited; the bounded search kept going and found the Netflix one.
+    assert [r.title for r in results] == ["Netflix Show"]
+    assert results[0].not_on_platforms == []
+    rank_prompts = [p for p in prompts if not p.startswith("A user asked for")]
+    # The fallback pass told the ranker not to judge streaming availability.
+    assert "Streaming availability does not count against fit" in rank_prompts[0]
 
 
 def test_ranking_sees_only_titles_on_the_requested_platform():
@@ -1655,6 +1748,12 @@ def test_off_platform_fallback_survives_when_no_on_platform_pick_fits():
     assert [r.title for r in results] == ["Spy Film"]
     # The fallback pick says it is not on what was asked for.
     assert results[0].not_on_platforms == ["Netflix"]
+    rank_prompts = [c.args[0] for c in llm.generate.call_args_list
+                    if not c.args[0].startswith("A user asked for")]
+    # The on-service ranking is strict; the whole-pool retry is a fallback
+    # ranking and must not treat availability as required.
+    assert "Streaming availability does not count against fit" not in rank_prompts[0]
+    assert "Streaming availability does not count against fit" in rank_prompts[1]
 
 
 def test_on_platform_picks_are_not_marked_off_platform():
@@ -1674,7 +1773,7 @@ def test_on_platform_picks_are_not_marked_off_platform():
     assert results[0].not_on_platforms == []
 
 
-def test_off_platform_notice_is_dropped_when_a_refill_finds_an_on_platform_pick():
+def test_an_on_platform_refill_pick_replaces_the_waiting_alternatives():
     off = make_meta("Off A", tmdb_id=1, content_type="movie")
     on = make_meta("On B", tmdb_id=9, content_type="movie")
     tmdb = MagicMock()
@@ -1690,9 +1789,67 @@ def test_off_platform_notice_is_dropped_when_a_refill_finds_an_on_platform_pick(
     with patch("recommender.query_engine.enrich_batch", return_value={}):
         results = ask("q", ctx, intent_override=_request_intent(top_n=2, platforms=["Netflix"]))
 
-    assert sorted(r.title for r in results) == ["Off A", "On B"]
-    # One pick is on Netflix, so "nothing on Netflix fit" would be false.
-    assert all(r.not_on_platforms == [] for r in results)
+    # A verified on-service match survived, so the waiting alternative is
+    # dropped rather than shown with its warning cleared.
+    assert [r.title for r in results] == ["On B"]
+    assert results[0].not_on_platforms == []
+
+
+def test_empty_rescue_pass_still_gets_a_final_service_specific_pass():
+    netflix_show = make_meta("Netflix Show", tmdb_id=6, content_type="movie")
+    tmdb = MagicMock()
+    # The rescue pass finds nothing; the final pass reaches the Netflix title.
+    tmdb.search_by_filters.side_effect = [[], [], [netflix_show]]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.return_value = ["Netflix"]
+
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if prompt.startswith("A user asked for"):
+            return "[]"
+        return _ranked("Netflix Show")
+
+    llm = MagicMock()
+    llm.provider = "mock"
+    llm.generate.side_effect = generate
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy movies on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    assert [r.title for r in results] == ["Netflix Show"]
+    suggestion_prompts = [p for p in prompts if p.startswith("A user asked for")]
+    # Restricted first, one unrestricted rescue, then the final restricted pass.
+    assert len(suggestion_prompts) == 3
+    assert "Only titles streaming on Netflix" in suggestion_prompts[0]
+    assert "Ignore streaming availability" in suggestion_prompts[1]
+    assert "Only titles streaming on Netflix" in suggestion_prompts[2]
+
+
+def test_initial_off_service_pool_is_ranked_with_availability_relaxed():
+    hulu_show = make_meta("Hulu Show", tmdb_id=5, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [hulu_show]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.return_value = ["Hulu"]
+    llm = make_mock_llm_sequence(["[]", _ranked("Hulu Show"), "[]", "[]"])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy movies on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    # The first-round ranking only had off-service titles, so it must not
+    # treat the requested service as a hard requirement.
+    rank_prompt = llm.generate.call_args_list[1].args[0]
+    assert "Streaming availability does not count against fit" in rank_prompt
+    assert [r.title for r in results] == ["Hulu Show"]
+    assert results[0].not_on_platforms == ["Netflix"]
 
 
 @pytest.mark.parametrize("requested, tmdb_name", [
@@ -2067,6 +2224,21 @@ def test_suggestion_prompt_names_the_year_range():
     assert "Only titles released" not in llm.generate.call_args.args[0]
 
 
+def test_suggestion_prompt_names_the_platform():
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy series", "P", llm, platforms=["Netflix"], region="US")
+    assert ("Only titles streaming on Netflix in the US count; "
+            "titles on other services are removed.") in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy series", "P", llm, platforms=["Netflix", "Hulu"])
+    assert "Only titles streaming on Netflix or Hulu count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm)
+    assert "Only titles streaming on" not in llm.generate.call_args.args[0]
+
+
 def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
     monkeypatch.setattr("config.MIN_YEAR", 2000)
     tmdb = MagicMock()
@@ -2078,3 +2250,17 @@ def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
         ask("spy movies", _request_ctx(tmdb, llm), intent_override=_request_intent())
 
     assert "Only titles released in 2000 or later count" in llm.generate.call_args_list[0].args[0]
+
+
+def test_ask_passes_the_requested_platform_to_suggestions():
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]"])
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        ask("spy series on Netflix", _request_ctx(tmdb, llm),
+            intent_override=_request_intent(platforms=["netflix"]))
+
+    prompt = llm.generate.call_args_list[0].args[0]
+    assert "Only titles streaming on Netflix in the US count" in prompt
