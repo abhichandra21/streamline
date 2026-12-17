@@ -101,6 +101,12 @@ def _on_platforms(provider_names: list[str] | None, requested_brands: list[str])
     return any(_canonical_provider(n) in requested_brands for n in (provider_names or []))
 
 
+def _requested_platform_brands(platforms: list[str] | None) -> list[str]:
+    """Map requested platform names (from the query or config) to brand labels."""
+    return [_canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
+            for p in (platforms or config.STREAMING_PLATFORMS)]
+
+
 MIN_QUERY_MATCH_SCORE = 0.6
 
 
@@ -405,7 +411,9 @@ def rank_candidates(
         '- One pick that misses the request costs more trust than a shorter list. '
         'Check every part of the query (genre, mood, pace, who it is for, type, era). '
         'If you would have to qualify the explanation, as in "only partly a spy show", '
-        '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n\n'
+        '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n'
+        '- Name a title as one this user likes or has watched only if it appears in the '
+        'taste profile or the feedback above; otherwise describe the taste without naming titles.\n\n'
         'Return ONLY valid JSON: a list of objects with fields:\n'
         '- id: integer (the candidate\'s number from the list above)\n'
         '- title: string (exact title from candidates)\n'
@@ -1022,7 +1030,9 @@ def ask(
                                              context_note=context_note,
                                              feedback_block=feedback_block,
                                              year_from=effective_year_from,
-                                             year_to=intent.year_to)
+                                             year_to=intent.year_to,
+                                             platforms=_requested_platform_brands(intent.platforms),
+                                             region=ctx.watch_region)
         log.debug("LLM suggested %d titles: %s", len(suggestions), suggestions)
         suggested_titles.update(suggestions)
         suggestion_count = 0
@@ -1098,10 +1108,7 @@ def ask(
         # every ranked slot, leaving nothing on the service the user asked for.
         # Compared by brand, since TMDB lists tiers and resells under several
         # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
-        requested_platforms = [
-            _canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
-            for p in (intent.platforms or config.STREAMING_PLATFORMS)
-        ]
+        requested_platforms = _requested_platform_brands(intent.platforms)
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1249,6 +1256,8 @@ def _generate_suggestions(
     feedback_block: str = "",
     year_from: int | None = None,
     year_to: int | None = None,
+    platforms: list[str] | None = None,
+    region: str = "",
 ) -> list[str]:
     """Ask LLM to suggest specific titles based on query and taste profile."""
     seen_ctx = ""
@@ -1259,6 +1268,15 @@ def _generate_suggestions(
         similar_ctx = f'\nThe user specifically wants something like: {", ".join(similar_to)}.\n'
     # Refinements such as "more obscure" arrive here, so the request can override the defaults below.
     note_ctx = f'Notes on the request: {context_note}\n' if context_note else ''
+    # Titles on other services are dropped by the platform filter, so say so up
+    # front rather than let the model fill slots with well-known titles elsewhere.
+    if platforms:
+        names = " or ".join(platforms)
+        region_note = f" in the {region}" if region else ""
+        platform_ctx = (f'Only titles streaming on {names}{region_note} count; '
+                        'titles on other services are removed. ')
+    else:
+        platform_ctx = ''
     # Titles outside the years are dropped later, so say so rather than waste slots.
     if year_from and year_to:
         years_ctx = f'Only titles released from {year_from} to {year_to} count. '
@@ -1281,7 +1299,7 @@ def _generate_suggestions(
         'movies, specials, episodes, documentaries about the subject, or anime unless asked. '
         'The user has seen about 2,000 titles including most famous classics, so list more '
         'than you think is needed; anything already seen is removed automatically. '
-        f'{years_ctx}{seen_ctx}\n'
+        f'{platform_ctx}{years_ctx}{seen_ctx}\n'
         'Return ONLY a JSON array of exact title strings.'
     )
     response_text = client.generate(prompt, role="reason", max_tokens=config.TOKENS_SUGGESTIONS,

@@ -390,6 +390,18 @@ def test_rank_candidates_prompt_allows_fewer_than_top_n():
     assert "Return EXACTLY" not in prompt
 
 
+def test_rank_prompt_limits_liked_title_claims():
+    candidates = [make_meta("Endeavour", tmdb_id=201)]
+    ranked = [{"title": "Endeavour", "explanation": "fits", "score": 0.9}]
+    client = make_mock_llm(json.dumps(ranked))
+
+    rank_candidates("cozy British mystery series", "profile", candidates, {}, client, top_n=1)
+
+    prompt = client.generate.call_args.args[0]
+    assert ("Name a title as one this user likes or has watched only if it appears in the "
+            "taste profile or the feedback above") in prompt
+
+
 def test_ask_excludes_watched_titles():
     meta_watched = make_meta("Broadchurch", tmdb_id=1)
     meta_new = make_meta("Hinterland", tmdb_id=2)
@@ -2067,6 +2079,21 @@ def test_suggestion_prompt_names_the_year_range():
     assert "Only titles released" not in llm.generate.call_args.args[0]
 
 
+def test_suggestion_prompt_names_the_platform():
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy series", "P", llm, platforms=["Netflix"], region="US")
+    assert ("Only titles streaming on Netflix in the US count; "
+            "titles on other services are removed.") in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy series", "P", llm, platforms=["Netflix", "Hulu"])
+    assert "Only titles streaming on Netflix or Hulu count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm)
+    assert "Only titles streaming on" not in llm.generate.call_args.args[0]
+
+
 def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
     monkeypatch.setattr("config.MIN_YEAR", 2000)
     tmdb = MagicMock()
@@ -2078,3 +2105,17 @@ def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
         ask("spy movies", _request_ctx(tmdb, llm), intent_override=_request_intent())
 
     assert "Only titles released in 2000 or later count" in llm.generate.call_args_list[0].args[0]
+
+
+def test_ask_passes_the_requested_platform_to_suggestions():
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]"])
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        ask("spy series on Netflix", _request_ctx(tmdb, llm),
+            intent_override=_request_intent(platforms=["netflix"]))
+
+    prompt = llm.generate.call_args_list[0].args[0]
+    assert "Only titles streaming on Netflix in the US count" in prompt
