@@ -423,8 +423,10 @@ def rank_candidates(
         'If you would have to qualify the explanation, as in "only partly a spy show", '
         '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n'
         + platform_rule +
-        '- Name a title as one this user likes or has watched only if it appears in the '
-        'taste profile or the feedback above; otherwise describe the taste without naming titles.\n\n'
+        '- Name a title as one this user likes or has watched only when the taste profile '
+        'or the feedback above states it as liked; a title under "Less like this" is one '
+        'they disliked, not evidence they like it. Otherwise describe the taste without '
+        'naming titles.\n\n'
         'Return ONLY valid JSON: a list of objects with fields:\n'
         '- id: integer (the candidate\'s number from the list above)\n'
         '- title: string (exact title from candidates)\n'
@@ -1126,6 +1128,11 @@ def ask(
         # every ranked slot, leaving nothing on the service the user asked for.
         # Compared by brand, since TMDB lists tiers and resells under several
         # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
+        # A ranking whose pool holds nothing on the requested services is the
+        # fallback ranking: say availability does not count against fit, or the
+        # ranker rejects the very titles the alternatives need.
+        fallback_ranking = bool(requested_platforms) and (
+            allow_platform_fallback or not platform_first)
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1136,6 +1143,10 @@ def ask(
                            if _on_platforms(names, requested_platforms)]
             log.debug("On requested platforms %s: %d of %d candidates",
                       requested_platforms, len(on_platform), len(candidates))
+            if not on_platform:
+                # Nothing on the services in this pool: this ranking feeds the
+                # unfiltered fallback below.
+                fallback_ranking = True
             # The first round keeps the whole pool when nothing is on the
             # platforms, so the unfiltered fallback below still has results.
             if on_platform or not (first_round or allow_platform_fallback):
@@ -1184,8 +1195,7 @@ def ask(
             results = rank_candidates(query, profile_for_prompt, candidates, enrichments,
                                       ctx.llm, rank_size, context_note=context_note,
                                       feedback_block=feedback_block,
-                                      relax_platform=allow_platform_fallback
-                                      and bool(requested_platforms))
+                                      relax_platform=fallback_ranking)
 
             annotated = []
             unfiltered = []
@@ -1225,21 +1235,19 @@ def ask(
         results = rank_candidates(query, profile_for_prompt, candidates, enrichments,
                                   ctx.llm, intent.top_n, context_note=context_note,
                                   feedback_block=feedback_block,
-                                  relax_platform=allow_platform_fallback
-                                  and bool(requested_platforms))
+                                  relax_platform=fallback_ranking)
         return results
 
     results = _rank_pool(candidates, context_note)
 
-    # An empty result with platforms requested means the platform-restricted
-    # suggestions and Discover found nothing on the services. The unfiltered
-    # fallback needs off-platform titles, so allow one unrestricted suggestion
-    # pass; its picks fall back like the first round's.
-    unrestricted_pass = bool(requested_platforms) and not results
+    # Off-service picks wait here, from every round: they must not fill the
+    # count and stop the search for verified on-service matches.
+    fallback_results = [r for r in results if r.not_on_platforms]
+    results = [r for r in results if not r.not_on_platforms]
 
-    # Off-platform picks from the unrestricted pass wait here: they must not
-    # fill the count and stop the search for on-platform matches.
-    fallback_results: list[Recommendation] = []
+    # Nothing on the services survived: the next suggestion pass runs
+    # unrestricted, because the alternatives need off-service titles.
+    unrestricted_pass = bool(requested_platforms) and not results
 
     # Ranking, the runtime filter, and the score cutoff can all leave fewer than
     # asked for. Go back for more, a hard-capped couple of times: reach further
@@ -1252,39 +1260,35 @@ def ask(
                   len(results), intent.top_n, round_no)
         before = len(candidates)
         discover_full = _add_discover(_DISCOVER_SIZE * (round_no + 1)) if discover_cts else False
-        allow_fallback = unrestricted_pass
+        rescue = unrestricted_pass
         unrestricted_pass = False
         suggested_any = _add_suggestions(
             sorted({c.title for c in candidates} | extra_excludes | suggested_titles)[:_REFILL_SEEN_MAX],
-            restrict_platforms=not allow_fallback)
+            restrict_platforms=not rescue)
         fresh = candidates[before:]
         attach_imdb_ratings(fresh, ctx.tmdb_client)
         if config.MIN_RATING > 0:
             fresh = [c for c in fresh if c.rating >= config.MIN_RATING]
         if fresh:
             seen = {(r.content_type, r.tmdb_id) for r in results}
+            # Rank with the fallback allowed so off-service titles from any
+            # round can become labeled alternatives once the search is done.
             new_recs = [r for r in _rank_pool(fresh, context_note, first_round=False,
-                                              allow_platform_fallback=allow_fallback)
+                                              allow_platform_fallback=True)
                         if (r.content_type, r.tmdb_id) not in seen]
-            if allow_fallback:
-                fallback_results += [r for r in new_recs if r.not_on_platforms]
-                new_recs = [r for r in new_recs if not r.not_on_platforms]
-            results += new_recs
+            fallback_results += [r for r in new_recs if r.not_on_platforms]
+            results += [r for r in new_recs if not r.not_on_platforms]
             results.sort(key=lambda r: r.score, reverse=True)
             results = results[:intent.top_n]
-        elif not discover_full and not suggested_any:
-            break   # both sources are out of titles; another round would find nothing
+        elif not discover_full and not suggested_any and not rescue:
+            break   # both sources are out of titles; another round would find
+                    # nothing. An empty rescue pass still earns the final
+                    # service-specific round.
 
-    # The alternatives are shown only if the bounded search found nothing
-    # on the requested services.
+    # The labeled alternatives are shown only if the bounded search found
+    # nothing on the requested services.
     if not results:
         results = fallback_results[:intent.top_n]
-
-    # A refill can add a pick that is on the requested service next to
-    # first-round fallback picks; "nothing on X fit" is then false.
-    if any(not r.not_on_platforms for r in results):
-        for r in results:
-            r.not_on_platforms = []
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent

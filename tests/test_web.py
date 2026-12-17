@@ -4591,3 +4591,36 @@ def test_result_cards_use_the_ranked_titles_own_tmdb_id(monkeypatch):
     ctx.tmdb_client.get_metadata.assert_not_called()
     assert items[0]["tmdb_id"] == 275
     assert items[0]["tmdb_url"] == "https://www.themoviedb.org/movie/275"
+
+
+class TestResultsOffPlatformBanner:
+    def _render(self, results):
+        with app.test_request_context():
+            from flask import render_template
+            html = render_template("_results.html", error=None,
+                                   results=results, query="spy movies on Netflix")
+        return " ".join(html.split())
+
+    def _result(self, **overrides):
+        result = dict(
+            title="Hulu Show", content_type="movie", score=0.9,
+            vote_average=8.0, rating_source="tmdb", genres=[],
+            explanation="Fits.", streaming_providers=["Hulu"],
+            poster=None, tmdb_url=None, imdb_url=None, tmdb_id=5,
+            user_state={"in_archive": False, "in_watchlist": False},
+            not_on_platforms=["Netflix"],
+        )
+        result.update(overrides)
+        return result
+
+    def test_banner_says_on_other_services_when_tmdb_has_provider_data(self):
+        html = self._render([self._result()])
+        assert "Nothing on Netflix fit this search." in html
+        assert "These picks are on other services." in html
+        assert "no streaming providers" not in html
+
+    def test_banner_covers_picks_with_no_provider_data(self):
+        html = self._render([self._result(streaming_providers=[])])
+        assert "Nothing on Netflix fit this search." in html
+        assert ("These picks are on other services, or TMDB lists no "
+                "streaming providers for them.") in html
