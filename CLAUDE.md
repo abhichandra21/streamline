@@ -53,6 +53,7 @@ python3 -m pytest tests/test_query_engine.py -v
 ./recommend --liked "Title"                    # feedback
 ./recommend --add "Title" --type tv            # add to watch history
 ./recommend plex ratings                       # bring Plex rating changes into Streamline
+./recommend backup                             # back up the database, settings and keys (also daily from the web app)
 
 # Web UI
 ./recommend-web start                          # http://localhost:5051
@@ -61,7 +62,7 @@ python3 -m pytest tests/test_query_engine.py -v
 # Read-only JSON + iCal for Home Assistant: /api/summary, /api/on-deck,
 # /api/watchlist, /api/coming-soon.ics (see docs/home-assistant.md)
 
-# Docker: same commands inside the container; data, cache, logs and both config files are bind mounts
+# Docker: same commands inside the container; all app data is one bind mount (/config, STREAMLINE_HOME)
 docker compose run --rm streamline ./recommend setup
 docker compose up -d                           # image: ghcr.io/abhichandra21/streamline
 
@@ -75,7 +76,7 @@ docker compose up -d                           # image: ghcr.io/abhichandra21/st
 ./recommend-mirror --dry-run                   # show the steps, change nothing
 ```
 
-Required environment variables: `TMDB_API_KEY`, plus `ANTHROPIC_API_KEY` and/or `GEMINI_API_KEY` or `OPENAI_API_KEY`.
+Required environment variables: `TMDB_API_KEY`, plus `ANTHROPIC_API_KEY` and/or `GEMINI_API_KEY` or `OPENAI_API_KEY`, or `TOLLFREE_API_KEY` for `provider: tollfree` (the local subscription service; Streamline never falls back from it to a paid API).
 `.env` is optional local convenience. Defaults in `config.yaml` (tracked); overrides in `config.local.yaml` (gitignored): export paths, and whatever the Settings page saves, which writes only the values that differ from `config.yaml`.
 
 ## Docs
@@ -102,9 +103,10 @@ Two-phase LLM pipeline. LLM calls use roles ("fast" for enrichment, "reason" for
 - `recommender/tvdb.py` — A followed show's release time from TheTVDB (`airsTime`, read in the main timezone of the show's home country, not the network's as Sonarr does), looked up by the TVDB ID TMDB lists, cached in `cache/tvdb/` and re-checked weekly. Covers streaming drop times too; Apple TV shows listed at midnight count from 9 PM Eastern the evening before; Netflix shows always count from 3 AM Eastern. On Deck counts an episode as aired at its TMDB air date plus that time; with no `TVDB_API_KEY`, no time, or an unmapped country it counts from midnight Central. Failures keep the last saved time or the midnight rule. Credited on On Deck.
 - `recommender/watch_index.py` — Content-type-aware dual-key dedup (TMDB ID + `(normalized_title, content_type)`). Post-build rapidfuzz dedup. Stale cache cleanup.
 - `recommender/enricher.py` — LLM enrichment (role=fast), 30s timeout, rate limit retry. Only caches successful responses. Identity-keyed index (`content_type/tmdb_id` or `unknown/slug`).
-- `recommender/taste_profile_builder.py` — Batched prose profile builder (200 titles/batch, rate limit retry, merge pass). No top-N limit. Rebuilt only on request (`--refresh-profile`, `--rethink-themes`, or first install); `--refresh-data` never rebuilds it.
+- `recommender/taste_profile_builder.py` — Batched prose profile builder (200 titles/batch, rate limit retry, merge pass). A batch that still fails, or fails with an error marked not to retry, stops the build; finished batches stay cached so the next run resumes. No top-N limit. Rebuilt only on request (`--refresh-profile`, `--rethink-themes`, or first install); `--refresh-data` never rebuilds it.
 - `recommender/taste_tags.py`, `taste_themes.py`, `taste_rows.py` — Taste rows built from Loved titles (Rate It, followed shows): 5-8 tags per title, a 10-16 theme map, code placement with saved AI placements for unclear titles, saved row words. All cached, so an unchanged rebuild makes no LLM calls.
 - `recommender/setup_runs.py` — One setup run at a time: every `recommender.setup` run (terminal, timer, web) holds `cache/setup.lock` and writes `cache/setup_status.json` at start and end. Settings starts runs as their own process (`python -u -m recommender.setup <flag>`, output in `logs/setup-<time>.log`) and shows the last one. Before the first build every page except Settings, `/setup/`, `/healthz`, the Plex webhook, `/api/`, logs and help redirects to Settings `#get-started`; the shared context reloads when `watch_index.json` or `taste_profile.txt` changes, so no restart is needed after a rebuild.
+- `recommender/backup.py` — One zip per backup (database via SQLite's backup API, `config.local.yaml`, `.env`, `data/keys.env`, overrides, manual lists, the watch index, TMDB title details `tmdb/movie` and `tmdb/tv`, and the AI-written cache files: taste profile, taste rows, enrichments; about 50 MB) in `data/backups/`, plus optional copies to `backup.folder` and `backup.rclone_remote` (rclone subprocess). Each place keeps the newest `backup.keep`. The web app starts one a day from a background thread checked hourly; Settings > Backups has Back up now, status, downloads and the two places. `fcntl` lock: one backup at a time.
 - `recommender/show_tracker.py` — On Deck: followed shows, release snapshots, ready-now / Coming soon / Worth following sections.
 - `recommender/signals.py` — Scoring. Every watched title scores 1.0 by default (`scoring.use_viewing_signals: false`); when on, completion (50%) + rewatch (30%) + true half-life recency decay (20%).
 - `recommender/query_engine.py` — Full online pipeline. "Why not X?" trace mode, conversational context, platform filtering.
@@ -125,11 +127,11 @@ Two-phase LLM pipeline. LLM calls use roles ("fast" for enrichment, "reason" for
 - `UsageStats` — accumulated token counts and cost per query
 
 ### Cache Layout
-All under `recommender/cache/`: `tmdb/`, `enrichments/` (+ identity-keyed index.json), `providers/`, `find/` (Find page: US now-playing ids on a 6h TTL, and `language_<code>.json` IMDb-rated language lists), `tmdb/external_ids/` (TMDB-to-IMDb ID map), `imdb_ratings.db` (IMDb ratings copy), `releases/` and `tvdb/` (On Deck), `watch_index.json`, `taste_profile.txt` (+ timestamped backups), `taste_profile_structured.json`, `taste_tags.json` / `taste_themes.json` / `taste_placements.json` / `taste_words.json` (taste rows), `feedback.json` (deprecated). User-managed state (watchlist, ratings, manual archive) and query history live in the same SQLite database as imported watch events (`data/streamline.db`). A pre-SQLite `query_history.json` is imported once and kept as `query_history.json.migrated`.
+All under the cache root (`recommender/cache/` in a checkout, `$STREAMLINE_HOME/recommender/cache/` when one is selected; same for `data/` and `logs/`): `tmdb/`, `enrichments/` (+ identity-keyed index.json), `providers/`, `find/` (Find page: US now-playing ids on a 6h TTL, and `language_<code>.json` IMDb-rated language lists), `tmdb/external_ids/` (TMDB-to-IMDb ID map), `imdb_ratings.db` (IMDb ratings copy), `releases/` and `tvdb/` (On Deck), `watch_index.json`, `taste_profile.txt` (+ timestamped backups), `taste_profile_structured.json`, `taste_tags.json` / `taste_themes.json` / `taste_placements.json` / `taste_words.json` (taste rows), `feedback.json` (deprecated). User-managed state (watchlist, ratings, manual archive) and query history live in the same SQLite database as imported watch events (`data/streamline.db`). A pre-SQLite `query_history.json` is imported once and kept as `query_history.json.migrated`.
 
 ## Configuration
 
-- **Environment variables** — secrets: `TMDB_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, for Plex `PLEX_WEBHOOK_TOKEN`, `PLEX_URL`, `PLEX_TOKEN`, and `TVDB_API_KEY` for On Deck air times
+- **Environment variables** — secrets: `TMDB_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `TOLLFREE_API_KEY`, for Plex `PLEX_WEBHOOK_TOKEN`, `PLEX_URL`, `PLEX_TOKEN`, and `TVDB_API_KEY` for On Deck air times. `STREAMLINE_HOME` selects one folder for all app data (database, keys, `config.local.yaml`, caches, logs, in the checkout's relative layout); unset keeps the checkout layout, an unusable folder stops the app with a clear message, and the Docker image sets it to `/config`
 - **`.env`** — optional local convenience for setting those variables
 - **`data/keys.env`** — the same keys saved from the Settings page Keys section (`config.SETTINGS_KEY_NAMES`); a value there wins over the environment. Written mode 0600, never sent back to the browser
 - **`config.yaml`** — all settings in sections:

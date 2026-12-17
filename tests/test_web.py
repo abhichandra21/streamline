@@ -1,10 +1,12 @@
 """Tests for the web UI contract: jobs, progressive enhancement, settings/rebuild separation."""
 
 import time
+from copy import deepcopy
 from datetime import datetime, timedelta
 from unittest.mock import patch, MagicMock
 
 import pytest
+import yaml
 
 from recommender import web
 from recommender.jobs import Job, JobRegistry
@@ -1265,13 +1267,45 @@ class TestSettingsKeys:
         assert "environment-secret" not in html
 
 
+class TestSettingsArrPage:
+    def test_full_page_renders_each_services_saved_pickers(self, client, monkeypatch):
+        destinations = {
+            "radarr": {"root_folder": "/movies", "quality_profile": "Movie HD"},
+            "sonarr": {"root_folder": "/shows", "quality_profile": "TV HD"},
+        }
+        monkeypatch.setattr(web.config, "ARR_SETTINGS", destinations)
+
+        response = client.get("/settings")
+
+        assert response.status_code == 200
+        html = response.get_data(as_text=True)
+        for service, settings in destinations.items():
+            assert html.count(f'id="arr-{service}-choices"') == 1
+            assert f'hx-target="#arr-{service}-choices"' in html
+            for field, value in settings.items():
+                picker = html.split(f'name="{service}_{field}"', 1)[1].split("</select>", 1)[0]
+                assert f'<option value="{value}" selected>' in picker
+
+    def test_save_reports_a_deferred_reload(self, client, monkeypatch):
+        monkeypatch.setattr(web, "_save_config_yaml", MagicMock())
+        monkeypatch.setattr(web, "_reload_app_config", lambda: False)
+
+        response = client.post("/settings/arr", data=_csrf_form(), follow_redirects=True)
+
+        assert response.status_code == 200
+        assert "The new destinations apply once the current background jobs finish." in response.get_data(as_text=True)
+
+
 # ── Watch-history exports and other fields on the Settings page ───────────────
 
 class TestSettingsExports:
     HBO = {"provider": "hbo", "label": "Max (HBO)", "paths": ["data/Max"], "missing": [], "event_count": 412}
 
     def _post(self, client, rows, **fields):
+        # The saved paths, not the owner's config.local.yaml, so a fresh checkout behaves the same.
+        saved = {row["provider"]: [str(web._APP_HOME / path) for path in row["paths"]] for row in rows}
         with patch("recommender.web._settings_exports", return_value=rows), \
+                patch("config.PLATFORM_PATHS", saved), \
                 patch("recommender.web._load_config_yaml", return_value={}), \
                 patch("recommender.web._save_config_yaml") as save, \
                 patch("recommender.web._reload_app_config", return_value=True):
@@ -1292,7 +1326,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_an_unchanged_missing_export_does_not_block_other_settings(self, client, monkeypatch):
-        monkeypatch.setitem(web.config.PLATFORM_PATHS, "prime", [str(web._REPO_ROOT / "data/gone.zip")])
+        monkeypatch.setitem(web.config.PLATFORM_PATHS, "prime", [str(web._APP_HOME / "data/gone.zip")])
         prime = {"provider": "prime", "label": "Prime Video", "paths": ["data/gone.zip"],
                  "missing": ["data/gone.zip"], "event_count": 0}
         resp, save = self._post(client, [prime], export_prime="data/gone.zip", wizard_max_questions="6")
@@ -1301,7 +1335,7 @@ class TestSettingsExports:
         assert "prime" not in save.call_args.args[0].get("platform_paths", {})
 
     def test_an_export_outside_the_data_folder_is_refused(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         (tmp_path / "data").mkdir()
         resp, save = self._post(client, [self.HBO], export_hbo="data/../config.local.yaml\n/etc/passwd")
 
@@ -1309,7 +1343,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_a_new_export_path_is_saved_and_asks_for_a_data_refresh(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         (tmp_path / "data" / "max-export").mkdir(parents=True)
         resp, save = self._post(client, [self.HBO], export_hbo="data/max-export\n", disney_profiles="Abhishek, Kids")
 
@@ -1318,8 +1352,30 @@ class TestSettingsExports:
         assert saved["disney_profiles"] == ["Abhishek", "Kids"]
         assert "refresh-data" in resp.headers["Location"]
 
+    def test_netflix_profiles_are_saved_and_ask_for_a_data_refresh(self, client, tmp_path, monkeypatch):
+        import config
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
+        (tmp_path / "data" / "Max").mkdir(parents=True)
+        monkeypatch.setattr(config, "NETFLIX_PROFILES", [])
+        # The Max path stays as saved, so only the Netflix field can ask for the refresh.
+        resp, save = self._post(client, [self.HBO], export_hbo="data/Max",
+                                netflix_profiles="Ratna, Abhishek")
+
+        assert save.call_args.args[0]["netflix_profiles"] == ["Ratna", "Abhishek"]
+        assert "refresh-data" in resp.headers["Location"]
+
+    def test_settings_shows_the_netflix_profiles_field(self, client, monkeypatch):
+        import config
+        monkeypatch.setattr(config, "NETFLIX_PROFILES", ["Ratna", "Abhishek"])
+
+        page = client.get("/settings").data.decode()
+
+        assert 'name="netflix_profiles"' in page
+        assert 'value="Ratna, Abhishek"' in page
+
     def test_a_config_local_folder_shows_how_to_fix_it(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_CONFIG_PATH", tmp_path / "config.yaml")
+        import config
+        monkeypatch.setattr(config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.yaml")
         (tmp_path / "config.local.yaml").mkdir()
 
         assert client.get("/settings").status_code == 200
@@ -1328,7 +1384,7 @@ class TestSettingsExports:
         save.assert_not_called()
 
     def test_before_the_first_build_saving_exports_asks_for_no_rebuild(self, client, tmp_path, monkeypatch):
-        monkeypatch.setattr(web, "_REPO_ROOT", tmp_path)
+        monkeypatch.setattr(web, "_APP_HOME", tmp_path)
         monkeypatch.setattr(web.config, "WATCH_INDEX_PATH", str(tmp_path / "watch_index.json"))
         (tmp_path / "data" / "max-export").mkdir(parents=True)
         resp, save = self._post(client, [self.HBO], export_hbo="data/max-export\n")
@@ -1555,6 +1611,40 @@ class TestSettingsSaveRebuild:
         assert "reload_deferred=1" in resp.headers["Location"]
 
 
+class TestSettingsTollfreeProvider:
+    """tollfree must be a choice on the page: with no matching option, saving any
+    setting would submit the first one, Anthropic, and switch to the paid API."""
+
+    TOLLFREE_CFG = {
+        "provider": "tollfree",
+        "models": {"tollfree": {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5",
+                                "base_url": "http://127.0.0.1:8096/v1"}},
+    }
+
+    def test_settings_page_shows_tollfree_selected(self, client):
+        with patch("recommender.web._load_config_yaml", return_value=deepcopy(self.TOLLFREE_CFG)):
+            page = client.get("/settings").data.decode()
+
+        assert '<option value="tollfree" selected>' in page
+        assert 'name="tollfree_fast" value="claude/haiku-5-5"' in page
+        assert 'placeholder="TOLLFREE_API_KEY"' in page
+
+    @patch("recommender.web._reload_app_config", return_value=True)
+    @patch("recommender.web._save_config_yaml")
+    def test_saving_with_tollfree_keeps_it_and_its_models(self, mock_save, _reload, client):
+        with patch("recommender.web._load_config_yaml", return_value=deepcopy(self.TOLLFREE_CFG)):
+            resp = client.post("/settings", data=_csrf_form(
+                provider="tollfree", tollfree_fast="claude/haiku-5-5", tollfree_reason="claude/sonnet-5-5",
+                weight_completion="0.5", weight_rewatch="0.3", weight_recency="0.2",
+                log_level="WARNING", manual_timestamp_mode="now",
+            ))
+
+        assert resp.status_code == 302
+        saved = mock_save.call_args[0][0]
+        assert saved["provider"] == "tollfree"
+        assert saved["models"]["tollfree"] == {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5"}
+
+
 # ── Browser rebuild route removed ─────────────────────────────────────────────
 
 class TestRebuildRouteRemoved:
@@ -1725,6 +1815,104 @@ class TestWatchlistRedirectFallback:
             assert resp.status_code == 200, bad
 
 
+class TestManualWatchlistAdd:
+    @pytest.fixture(autouse=True)
+    def configure_watchlist(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web.config, "EVENT_DB_PATH", str(tmp_path / "watchlist.db"))
+        monkeypatch.setattr(web.config, "FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+        monkeypatch.setattr(web.config, "CACHE_DIR", str(tmp_path / "tmdb"))
+        monkeypatch.setattr(web.config, "TMDB_API_KEY", "test-tmdb-key")
+        monkeypatch.setattr(web, "_user_store_ready", False)
+        monkeypatch.setattr(web, "_ensure_imdb_refresh", lambda: None)
+
+    @pytest.fixture
+    def fake_tmdb(self, monkeypatch):
+        """TMDB answers for two films called Sabrina; TV search finds nothing."""
+        films = {
+            11: {"id": 11, "title": "Sabrina", "release_date": "1954-09-03", "poster_path": "/old.jpg"},
+            22: {"id": 22, "title": "Sabrina", "release_date": "1995-12-15", "poster_path": "/new.jpg"},
+        }
+        searches = []
+
+        def tmdb_get(self, endpoint, params=None):
+            if endpoint.startswith("search/"):
+                searches.append(endpoint)
+                return {"results": list(films.values()) if endpoint == "search/movie" else []}
+            if endpoint.endswith("/watch/providers"):
+                return {"results": {}}
+            if endpoint.startswith("movie/"):
+                return films[int(endpoint.split("/")[1])]
+            raise AssertionError(endpoint)
+
+        monkeypatch.setattr(web.TmdbClient, "_get", tmdb_get)
+        tmdb = web.TmdbClient(web.config.TMDB_API_KEY, web.config.CACHE_DIR)
+        monkeypatch.setattr(web, "_get_context", lambda: MagicMock(tmdb_client=tmdb))
+        return searches
+
+    def _resolve(self, client, title="Sabrina", content_type="movie"):
+        return client.post("/watchlist/resolve", data=_csrf_form(title=title, content_type=content_type))
+
+    def _confirm(self, client, **fields):
+        data = {"title": "Sabrina", "content_type": "movie", "resolution": "add", "tmdb_id": "22", **fields}
+        return client.post("/watchlist/confirm", data=_csrf_form(**data))
+
+    def test_add_title_uses_the_archive_picker_and_saves_to_the_watchlist(self, client, fake_tmdb):
+        empty = client.get("/watchlist").get_data(as_text=True)
+        assert "Nothing saved yet" in empty
+        assert "+ Add Title" in empty
+        assert 'hx-post="/watchlist/resolve"' in empty
+        assert fake_tmdb == []
+
+        picker = self._resolve(client).get_data(as_text=True)
+        assert sorted(fake_tmdb) == ["search/movie", "search/tv"]
+        assert "(1954)" in picker and "(1995)" in picker
+        assert "https://image.tmdb.org/t/p/w185/new.jpg" in picker
+        assert 'hx-post="/watchlist/confirm"' in picker
+        assert "/archive/" not in picker
+        assert web.user_store.list_saved_titles(web.config.EVENT_DB_PATH) == []
+
+        saved = self._confirm(client)
+        assert saved.status_code == 200
+        assert saved.headers["HX-Refresh"] == "true"
+        page = client.get("/watchlist").get_data(as_text=True)
+        assert "https://www.themoviedb.org/movie/22" in page
+        assert "Not on your services" in page
+        assert client.get("/watchlist/export").get_data(as_text=True).count("Sabrina,movie,22,") == 1
+
+        again = self._resolve(client).get_data(as_text=True)
+        assert again.count("Already on your watchlist") == 1
+        assert again.count('name="resolution" value="add"') == 1
+        assert 'value="mark_watched"' not in again
+
+        self._confirm(client, tmdb_id="11")
+        items = web.user_store.list_saved_titles(web.config.EVENT_DB_PATH, status="watchlist")
+        assert sorted(item["tmdb_id"] for item in items) == [11, 22]
+        assert web.user_store.list_manual_archive(web.config.EVENT_DB_PATH) == []
+
+    def test_none_of_these_saves_the_typed_title_unmatched(self, client, fake_tmdb):
+        picker = self._resolve(client, title="Home Movie").get_data(as_text=True)
+        assert 'hx-post="/watchlist/confirm" hx-target="#archive-modal" hx-swap="innerHTML" class="unmatched-form"' in picker
+        assert 'hx-post="/watchlist/resolve" hx-target="#archive-modal" hx-swap="innerHTML" class="retry-form"' in picker
+
+        resp = self._confirm(client, title="Home Movie", resolution="unmatched", tmdb_id="")
+        assert resp.headers["HX-Refresh"] == "true"
+        items = web.user_store.list_saved_titles(web.config.EVENT_DB_PATH, status="watchlist")
+        assert [(i["title"], i["tmdb_id"]) for i in items] == [("Home Movie", None)]
+
+    def test_missing_title_tmdb_id_or_resolution_is_rejected(self, client):
+        assert self._resolve(client, title="").status_code == 400
+        assert self._confirm(client, title="").status_code == 400
+        assert self._confirm(client, tmdb_id="").status_code == 400
+        assert self._confirm(client, resolution="bogus").status_code == 400
+
+    def test_archive_picker_still_saves_to_the_archive(self, client, fake_tmdb):
+        picker = client.post("/archive/resolve", data=_csrf_form(title="Sabrina", content_type="movie"))
+        html = picker.get_data(as_text=True)
+        assert 'hx-post="/archive/confirm"' in html
+        assert 'hx-post="/archive/resolve"' in html
+        assert "/watchlist/" not in html
+
+
 class TestArchiveRoutes:
 
     def test_add_to_archive(self, client, tmp_path, monkeypatch):
@@ -1761,6 +1949,29 @@ class TestArchiveRoutes:
         ratings = load_ratings(db)
         assert len(ratings) == 1
         assert ratings[0]["rating"] == "more"
+
+    def test_same_name_titles_get_separate_rating_widgets(self, client, tmp_path, monkeypatch):
+        """Fargo the show and Fargo the film can sit on one results page. Their
+        rating widgets need different element ids, or a click under one card
+        swaps in (and later saves) the other title."""
+        import re
+        from recommender.user_store import init_db
+
+        db = str(tmp_path / "test.db")
+        init_db(db)
+        monkeypatch.setattr("config.EVENT_DB_PATH", db)
+        monkeypatch.setattr("config.FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+        monkeypatch.setattr("config.PROFILE_STALE_FLAG", str(tmp_path / "stale"))
+
+        def _ids(route, **fields):
+            html = client.post(route, data={**_csrf_form(), "title": "Fargo", **fields}).get_data(as_text=True)
+            return set(re.findall(r'id="(rating-[^"]+)"', html))
+
+        for route, extra in (("/archive/add", {}), ("/archive/rate", {"rating": "more"})):
+            show = _ids(route, content_type="tv", tmdb_id="60622", **extra)
+            film = _ids(route, content_type="movie", tmdb_id="275", **extra)
+            assert show and film, route
+            assert show.isdisjoint(film), route
 
     def test_clear_rating(self, client, tmp_path, monkeypatch):
         from recommender.user_store import init_db, rate_title, load_ratings
@@ -1968,6 +2179,29 @@ def test_recent_sort_uses_real_plays_not_the_downloads_list_date(client, tmp_pat
          patch("recommender.web.event_store.last_played", return_value=played):
         html = client.get("/history?sort=recent").data.decode()
     assert html.index("Qreal Pick") < html.index("Qboth Pick") < html.index("Qlist Pick")
+
+
+def test_archive_shows_no_date_for_a_max_title(client, tmp_path, monkeypatch):
+    """A Max watch carries the import time, which can read as tomorrow; only real dates show."""
+    from unittest.mock import MagicMock, patch
+    from recommender.user_store import init_db
+
+    db = str(tmp_path / "test.db")
+    init_db(db)
+    monkeypatch.setattr("config.EVENT_DB_PATH", db)
+    monkeypatch.setattr("config.FEEDBACK_PATH", str(tmp_path / "feedback.json"))
+    mock_ctx = MagicMock()
+    mock_ctx.watch_index.entries = [
+        {"title": "Qmax Pick", "content_type": "movie", "tmdb_id": None,
+         "platforms": ["hbo"], "last_watched": "2026-10-18T01:03:00"},
+        {"title": "Qreal Pick", "content_type": "movie", "tmdb_id": None,
+         "platforms": ["netflix"], "last_watched": "2026-05-01T00:00:00"},
+    ]
+    with patch("recommender.web._get_context", return_value=mock_ctx), \
+         patch("recommender.web.event_store.last_played", return_value={}):
+        html = client.get("/history").data.decode()
+    assert "2026-05-01" in html
+    assert "2026-10-18" not in html
 
 
 def test_recent_sort_keeps_types_apart_and_trusts_merged_real_dates(client, tmp_path, monkeypatch):
@@ -3793,6 +4027,74 @@ def test_dashboard_clusters_show_the_description_when_there_is_one():
     assert "Vera" in clusters[0]["body_html"]
 
 
+def test_version_comes_from_the_build_and_shortens_the_commit(monkeypatch):
+    web._app_version.cache_clear()
+    monkeypatch.setenv("STREAMLINE_VERSION", "master-" + "a1b2c3d" + "4" * 33)
+    try:
+        assert web._app_version() == "master-a1b2c3d"
+    finally:
+        web._app_version.cache_clear()
+
+
+def test_healthz_reports_the_version(client, monkeypatch):
+    monkeypatch.setattr(web, "_app_version", lambda: "v9.9.9")
+    assert client.get("/healthz").get_json()["version"] == "v9.9.9"
+
+
+def test_export_ages_flag_old_exports(monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(web.event_store, "newest_watch_by_provider", lambda db, providers: {
+        "netflix": "2026-10-10T20:00:00", "prime": "2026-09-17T20:00:00", "disney": "2026-03-01T20:00:00"})
+
+    ages = web._export_ages(today=date(2026, 10, 17))
+
+    assert [(a["label"], a["days_old"], a["level"]) for a in ages] == [
+        ("Disney+", 230, "stale"), ("Prime Video", 30, "aging"), ("Netflix", 7, "fresh")]
+
+
+def test_saving_from_a_search_records_the_search(client, tmp_path, monkeypatch):
+    from recommender.user_store import init_db, list_saved_titles
+    db = str(tmp_path / "test.db")
+    init_db(db)
+    monkeypatch.setattr("config.EVENT_DB_PATH", db)
+
+    client.post("/watchlist/save", data=_csrf_form(
+        title="Happy Valley", content_type="tv", tmdb_id="61244", source_query="northern crime"))
+
+    assert list_saved_titles(db)[0]["source_query"] == "northern crime"
+
+
+def test_saving_again_after_removing_keeps_the_search(client, tmp_path, monkeypatch):
+    """Searches page: Save, remove, Save again, each through the form the last step returned."""
+    import re
+    from recommender.user_store import init_db, list_saved_titles
+    db = str(tmp_path / "test.db")
+    init_db(db)
+    monkeypatch.setattr("config.EVENT_DB_PATH", db)
+
+    def hidden(html):
+        return dict(re.findall(r'name="(\w+)" value="([^"]*)"', html))
+
+    base = {"title": "Vera", "content_type": "tv", "tmdb_id": "5", "target_id": "s1"}
+    saved = client.post("/watchlist/save", data=_csrf_form(
+        **base, mode="toggle", source_query="northern crime")).data.decode()
+    removed = client.post("/watchlist/unsave", data=_csrf_form(**{
+        k: v for k, v in hidden(saved).items() if k != "_csrf_token"})).data.decode()
+    client.post("/watchlist/save", data=_csrf_form(**{
+        k: v for k, v in hidden(removed).items() if k != "_csrf_token"}))
+
+    assert list_saved_titles(db)[0]["source_query"] == "northern crime"
+
+
+def test_dashboard_skips_the_profiles_working_notes():
+    from recommender.web import _dashboard_clusters
+    prose = ("## Clusters (largest first)\n1. Crime\n## Northern crime\nYou love Vera.\n"
+             "## Count check\n21 titles in total.\n## Gentle comedy\nYou like Ted Lasso.")
+    clusters = _dashboard_clusters(prose, None)
+    assert [c["heading"] for c in clusters] == ["Northern crime", "Gentle comedy"]
+    assert "21 titles" not in clusters[0]["body_html"]
+
+
 def test_dashboard_clusters_fall_back_to_prose():
     from recommender.web import _dashboard_clusters
     clusters = _dashboard_clusters("## 1. Prose cluster\nSome **bold** text", None)
@@ -4184,3 +4486,108 @@ def test_a_finished_check_on_first_run_offers_a_reload(client, tmp_path, monkeyp
     assert "Reload the page" in body
     assert "/settings#get-started" in body
     assert "Open Streamline" not in body
+
+
+class TestBackups:
+    @pytest.fixture
+    def backup_dir(self, tmp_path, monkeypatch):
+        path = tmp_path / "backups"
+        path.mkdir()
+        monkeypatch.setattr(web.backup, "BACKUP_DIR", path)
+        return path
+
+    def test_download_serves_a_backup(self, client, backup_dir):
+        (backup_dir / "streamline-backup-20261019-030000.zip").write_bytes(b"zip")
+
+        resp = client.get("/settings/backups/streamline-backup-20261019-030000.zip")
+
+        assert resp.status_code == 200
+        assert resp.data == b"zip"
+        assert "attachment" in resp.headers["Content-Disposition"]
+
+    def test_download_refuses_any_other_file(self, client, backup_dir):
+        (backup_dir / "last_backup.json").write_text("{}")
+
+        assert client.get("/settings/backups/last_backup.json").status_code == 404
+        assert client.get("/settings/backups/..%2Fkeys.env").status_code == 404
+
+    def test_backup_now_starts_one_job(self, client, monkeypatch):
+        started = []
+        monkeypatch.setattr(web, "_start_backup", lambda force=False: started.append(force))
+
+        resp = client.post("/settings/backups", data=_csrf_form())
+
+        assert resp.status_code == 302
+        assert resp.headers["Location"].endswith("#backups")
+        assert started == [True]
+
+    @patch("recommender.web._reload_app_config", return_value=True)
+    def test_places_save_only_backup_settings(self, _reload, client, tmp_path, monkeypatch):
+        local = tmp_path / "config.local.yaml"
+        local.write_text("provider: gemini\n")
+        monkeypatch.setattr(web, "_local_config_path", lambda: local)
+        nas = tmp_path / "nas"
+        nas.mkdir()
+
+        resp = client.post("/settings/backups/places", data=_csrf_form(
+            backup_keep="5", backup_folder=str(nas), backup_rclone_remote="gdrive:Streamline"))
+
+        assert resp.status_code == 302
+        saved = yaml.safe_load(local.read_text())
+        assert saved == {"provider": "gemini", "backup": {
+            "keep": 5, "folder": str(nas), "rclone_remote": "gdrive:Streamline"}}
+
+    @pytest.mark.parametrize("form, message", [
+        ({"backup_folder": "/no/such/folder"}, "is not a folder the server can see"),
+        ({"backup_folder": "relative/path"}, "is not a folder the server can see"),
+        ({"backup_rclone_remote": "gdrive"}, "needs its name and a colon"),
+        ({"backup_keep": "0"}, "between 1 and 100"),
+    ])
+    def test_places_explain_a_bad_value(self, client, tmp_path, monkeypatch, form, message):
+        local = tmp_path / "config.local.yaml"
+        monkeypatch.setattr(web, "_local_config_path", lambda: local)
+
+        resp = client.post("/settings/backups/places", data=_csrf_form(**form))
+
+        assert message in resp.get_data(as_text=True)
+        assert not local.exists()
+
+    def test_status_poll_reloads_once_the_backup_is_done(self, client, monkeypatch):
+        monkeypatch.setattr(web, "_backup_running", lambda: True)
+        assert client.get("/settings/backups/status").status_code == 204
+        monkeypatch.setattr(web, "_backup_running", lambda: False)
+        assert client.get("/settings/backups/status").headers["HX-Refresh"] == "true"
+
+    def test_due_check_starts_only_one_job(self, monkeypatch):
+        submitted = []
+
+        class Job:
+            status = "running"
+        monkeypatch.setattr(web, "_backup_job_id", None)
+        monkeypatch.setattr(web.backup, "is_due", lambda: True)
+        monkeypatch.setattr(web.job_registry, "submit", lambda fn, label: submitted.append(label) or "j1")
+        monkeypatch.setattr(web.job_registry, "get", lambda job_id: Job())
+
+        assert web._start_backup() == "j1"
+        assert web._start_backup(force=True) == "j1"
+        assert submitted == ["backup"]
+
+
+def test_result_cards_use_the_ranked_titles_own_tmdb_id(monkeypatch):
+    """A result keeps the TMDB title it was ranked as; no title search picks another."""
+    from unittest.mock import MagicMock
+    from recommender import web
+    from recommender.models import Recommendation
+
+    us = MagicMock()
+    us.is_manually_watched.return_value = False
+    monkeypatch.setattr(web, "_load_user_state", lambda: us)
+    ctx = MagicMock()
+    rec = Recommendation(title="Fargo", content_type="movie", score=0.9, vote_average=8.1,
+                         genres=["Crime"], explanation="the film", tmdb_id=275)
+
+    items = web._build_result_items([rec], ctx)
+
+    ctx.tmdb_client.get_metadata.assert_not_called()
+    assert items[0]["tmdb_id"] == 275
+    assert items[0]["tmdb_url"] == "https://www.themoviedb.org/movie/275"

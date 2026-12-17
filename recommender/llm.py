@@ -32,6 +32,40 @@ _PRICING: dict[str, dict[str, float]] = {
 }
 
 
+class LLMNoRetryError(RuntimeError):
+    """A failure a retry would not fix. Callers must not retry it.
+
+    Raised when the server sends `x-should-retry: false` (tollfree does for plan
+    limits, its usage cutoff, billing, logins, timeouts and schema mismatches)
+    and for refusals. A retry would only wait, or spend quota on the same answer.
+    """
+
+
+def _no_retry_error(exc: Exception, model: str) -> LLMNoRetryError | None:
+    """The error to raise instead of exc when the server said not to retry it."""
+    response = getattr(exc, "response", None)
+    if response is None or response.headers.get("x-should-retry") != "false":
+        return None
+    body = getattr(exc, "body", None)
+    message = body.get("message") if isinstance(body, dict) else None
+    text = (f"LLM call failed and will not be retried (model={model}, "
+            f"HTTP {response.status_code}, type={getattr(exc, 'type', None)}): {message or exc}")
+    retry_after = response.headers.get("retry-after")
+    if retry_after:
+        text += f" Retry after {retry_after} s."
+    return LLMNoRetryError(text)
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    """The server's retry-after, when it is a wait worth sitting through (up to 60 s)."""
+    response = getattr(exc, "response", None)
+    try:
+        seconds = float(response.headers["retry-after"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return seconds if 0 < seconds <= 60 else None
+
+
 def _int_model_setting(models: dict[str, object], key: str, default: int) -> int:
     """Parse an integer model setting while preserving explicit zero values."""
     raw = models.get(key)
@@ -276,11 +310,19 @@ class OpenAIClient(LLMClient):
 
     provider = "openai"
 
-    def __init__(self, api_key: str, models: dict[str, object], base_url: str | None = None):
+    def __init__(self, api_key: str, models: dict[str, object], base_url: str | None = None,
+                 tollfree: bool = False):
         from openai import OpenAI
         kwargs: dict = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
+        # generate() is the only retry layer, so every retry is logged. The SDK's
+        # own silent retries would multiply it (a stuck call ran 3 full timeouts),
+        # and on tollfree each one re-runs a full generation on the subscription.
+        kwargs["max_retries"] = 0
+        self._tollfree = tollfree
+        if tollfree:
+            self.provider = "tollfree"
         self._client = OpenAI(**kwargs)
         self.models = models
         self.usage = UsageStats()
@@ -320,9 +362,32 @@ class OpenAIClient(LLMClient):
                 )
                 break
             except Exception as exc:
-                err = str(exc)
-                if ("429" in err or "rate" in err.lower() or "timeout" in err.lower()) and attempt < 2:
-                    wait = 30 * (attempt + 1)
+                no_retry = _no_retry_error(exc, model)
+                if no_retry is not None:
+                    raise no_retry from exc
+                if self._tollfree:
+                    import openai
+                    if isinstance(exc, openai.APITimeoutError):
+                        log.warning("tollfree call timed out after %.0fs (model=%s); not retried.",
+                                    scaled_timeout, model)
+                        raise LLMNoRetryError(
+                            f"tollfree call timed out after {scaled_timeout:.0f} s (model={model}); "
+                            "not retried, since a retry runs the whole generation again") from exc
+                    # Only these two mean no generation ran and a later try can succeed.
+                    error_type = getattr(exc, "type", None)
+                    if error_type in ("busy", "upstream_unavailable"):
+                        if attempt == 2:
+                            # Final, so callers do not run these three tries again.
+                            raise LLMNoRetryError(
+                                f"tollfree still {error_type} after 3 tries (model={model}): {exc}") from exc
+                        wait = _retry_after_seconds(exc) or 30 * (attempt + 1)
+                        log.warning("tollfree %s, waiting %ds (attempt %d/3)...", error_type, wait, attempt + 1)
+                        time.sleep(wait)
+                        continue
+                    raise
+                err = str(exc).lower()
+                if ("429" in err or "rate" in err or "timeout" in err or "timed out" in err) and attempt < 2:
+                    wait = _retry_after_seconds(exc) or 30 * (attempt + 1)
                     log.warning("OpenAI rate limited/timeout, waiting %ds (attempt %d/3)...", wait, attempt + 1)
                     time.sleep(wait)
                     continue
@@ -355,6 +420,11 @@ class OpenAIClient(LLMClient):
         if self.was_truncated:
             log.warning("OpenAI response truncated (max_tokens=%d, model=%s). "
                         "Increase the token limit in config.yaml.", adjusted_tokens, model)
+        # A refusal is a normal reply with no content; returning "" would hide it.
+        if choice.finish_reason == "content_filter" or getattr(choice.message, "refusal", None):
+            raise LLMNoRetryError(
+                f"OpenAI-compatible provider declined the request (model={model}, "
+                f"finish_reason={choice.finish_reason})")
 
         return text
 
@@ -365,9 +435,13 @@ def create_client(provider: str | None = None) -> LLMClient:
     Args:
         provider: Override provider name. If None, uses config.LLM_PROVIDER.
 
-    Supported providers: 'anthropic', 'gemini', 'openai', 'local'.
+    Supported providers: 'anthropic', 'gemini', 'openai', 'local', 'tollfree'.
     'local' is an alias for 'openai' with base_url pointing to a local endpoint
     (Ollama, LM Studio, vLLM, etc.). The API key is not required for local endpoints.
+    'tollfree' is the local service that answers through subscription CLIs; it
+    also uses the OpenAI client, and its key (TOLLFREE_API_KEY) is required.
+    Choosing it or a paid provider is the owner's setting: nothing here switches
+    from one to the other when a call fails.
     """
     import config
 
@@ -381,8 +455,13 @@ def create_client(provider: str | None = None) -> LLMClient:
         raise ValueError(f"No model config for provider '{provider}' in config.yaml")
 
     base_url = models.get("base_url") or None
+    if provider == "tollfree" and not base_url:
+        # Without it the OpenAI client would send the tollfree key to api.openai.com.
+        raise ValueError("models.tollfree.base_url is empty in config.yaml (tollfree listens on "
+                         "http://127.0.0.1:8096/v1)")
     is_local = provider == "local" or (
-        base_url and any(base_url.startswith(p) for p in ("http://localhost", "http://127.0.0.1"))
+        provider != "tollfree"
+        and base_url and any(base_url.startswith(p) for p in ("http://localhost", "http://127.0.0.1"))
     )
 
     api_key_env = config.get_llm_api_key_env(config_key)
@@ -402,7 +481,9 @@ def create_client(provider: str | None = None) -> LLMClient:
         return GeminiClient(api_key=api_key, models=models)
     elif provider == "anthropic":
         return AnthropicClient(api_key=api_key, models=models)
-    elif provider in ("openai", "local"):
-        return OpenAIClient(api_key=api_key, models=models, base_url=base_url)
+    elif provider in ("openai", "local", "tollfree"):
+        return OpenAIClient(api_key=api_key, models=models, base_url=base_url,
+                            tollfree=provider == "tollfree")
     else:
-        raise ValueError(f"Unknown LLM provider: {provider}. Use 'anthropic', 'gemini', 'openai', or 'local'.")
+        raise ValueError(f"Unknown LLM provider: {provider}. "
+                         "Use 'anthropic', 'gemini', 'openai', 'local', or 'tollfree'.")

@@ -300,12 +300,15 @@ def _saved_settings(config_path):
 
 
 def _settings_test_client(tmp_path, monkeypatch, raw_cfg: dict | None = None):
+    import config
     from recommender import web
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(raw_cfg or {}, sort_keys=False))
 
     monkeypatch.setattr(web, "_CONFIG_PATH", config_path)
+    # Settings save to the local config under the app home, not next to config.yaml.
+    monkeypatch.setattr(config, "LOCAL_CONFIG_PATH", tmp_path / "config.local.yaml")
     monkeypatch.setattr(web, "_reload_app_config", lambda: None)
     web.app.config.update(TESTING=True, SECRET_KEY="test-secret")
     client = web.app.test_client()
@@ -2128,6 +2131,31 @@ def test_settings_save_writes_only_changes_to_config_local(tmp_path, monkeypatch
     # Setting it back to config.yaml's value removes the override.
     client.post("/settings", data=_settings_form_data(web, raw_cfg, default_top_n="3"))
     assert "default_top_n" not in yaml.safe_load(local_path.read_text())
+
+
+def test_settings_save_lands_in_the_app_home_and_survives_a_restart(tmp_path, monkeypatch):
+    """The Settings page saves into STREAMLINE_HOME, and a fresh process reads it back."""
+    import config
+
+    home = (tmp_path / "home").resolve()
+    (home / "data").mkdir(parents=True)
+    # The home holds the library, so the old-layout guard stays quiet.
+    (home / "data" / "streamline.db").write_text("")
+    raw_cfg = {"provider": "anthropic", "default_top_n": 3}
+    client, config_path, web = _settings_test_client(tmp_path, monkeypatch, raw_cfg)
+    monkeypatch.setattr(config, "LOCAL_CONFIG_PATH", home / "config.local.yaml")
+
+    post_response = client.post("/settings", data=_settings_form_data(web, raw_cfg, default_top_n="7"))
+    assert post_response.status_code == 302
+
+    out = subprocess.run(
+        [sys.executable, "-c", "import config; print(config.DEFAULT_TOP_N)"],
+        cwd=Path(config.__file__).parent,
+        env={**os.environ, "STREAMLINE_HOME": str(home)},
+        capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "7"
 
 
 def test_settings_save_clears_custom_api_key_env_set_in_config_local(tmp_path, monkeypatch):

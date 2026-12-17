@@ -6,6 +6,8 @@ __pycache__/
 .env.bak-*
 .envrc
 config.local.yaml
+# The Docker app-data folder (keys, database, exports) when compose runs from a checkout.
+/config/
 .web.pid
 logs/
 .superpowers/

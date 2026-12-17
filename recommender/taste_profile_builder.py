@@ -7,7 +7,7 @@ from pathlib import Path
 
 import config
 from .ingestion.base import SYNTHETIC_TIMESTAMP_PLATFORMS, WatchEvent
-from .llm import LLMClient
+from .llm import LLMClient, LLMNoRetryError
 
 log = logging.getLogger("recommender.profile")
 
@@ -311,7 +311,7 @@ def _merge_profiles(
         f"{profiles_str}"
     )
     clusters_text = client.generate(cluster_prompt, role="reason",
-                                     max_tokens=500, timeout=config.TIMEOUT_PROFILE_MERGE).strip()
+                                     max_tokens=config.TOKENS_PROFILE_CLUSTERS, timeout=config.TIMEOUT_PROFILE_MERGE).strip()
     log.debug("Extracted clusters: %s", clusters_text[:500])
 
     # Enforce maximum clusters and keep family/co-viewing patterns from occupying the top slots.
@@ -389,6 +389,8 @@ def build(
             + ("what they consistently finish, and notable patterns.\n" if config.USE_VIEWING_SIGNALS
                else "what they keep coming back to, and notable patterns.\n")
             + f"{_CLUSTER_COUNT_NOTE}"
+            "Write one section (## heading) per cluster, largest first, with the cluster's name as "
+            "the heading. No other sections: no cluster overview, summary or count check.\n"
             "Write in second person (\"You gravitate toward...\")."
             f"{negative_section}\n\n"
             f"{'' if config.USE_VIEWING_SIGNALS else _EQUAL_WEIGHT_NOTE + chr(10)}"
@@ -433,18 +435,22 @@ def build(
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
+                    # A profile built with a batch missing is wrong, so stop. Finished
+                    # batches are cached, and the next run resumes from this one.
+                    if isinstance(exc, LLMNoRetryError) or attempt == 2:
+                        raise RuntimeError(
+                            f"Taste profile batch {i + 1}/{total} failed: {exc}. Finished batches "
+                            "are saved; run --refresh-profile again to resume.") from exc
                     err = str(exc).lower()
                     is_retryable = ("rate" in err or "429" in err
                                     or "timeout" in err or "timed out" in err)
-                    if is_retryable and attempt < 2:
+                    if is_retryable:
                         wait = config.RATE_LIMIT_WAIT if "rate" in err or "429" in err else 10
                         reason = "Rate limited" if "429" in err or "rate" in err else "Timed out"
                         log.info("%s, waiting %ds (attempt %d/3)...", reason, wait, attempt + 1)
                         time.sleep(wait)
                     else:
                         log.warning("Batch %d failed (attempt %d): %s", i + 1, attempt + 1, exc)
-                        if attempt == 2:
-                            log.warning("Batch %d failed after 3 retries, skipping.", i + 1)
     except KeyboardInterrupt:
         on_disk = sum(1 for f in _BATCH_DIR.glob("batch_*.txt")) if _BATCH_DIR.exists() else 0
         log.info("Interrupted. %d/%d batches saved to cache.", on_disk, total)

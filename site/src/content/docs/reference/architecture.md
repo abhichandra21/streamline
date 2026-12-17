@@ -165,7 +165,7 @@ The online pipeline:
   - TMDB Discover (structured metadata filter)
   - Claude suggestions (semantic, taste-aware — always runs, not just as fallback)
   
-  Both TV and movie versions are kept for suggested titles (ranker decides). Results are deduplicated by TMDB ID.
+  When a suggested name matches both a show and a movie, both are kept unless one has under a fifth of the other's TMDB votes (so "Happy Valley" stays the series, not a small documentary). Results are deduplicated by TMDB ID.
 
 **3. Watch filter** — Content-type-aware exclusion via watch index.
 
@@ -179,7 +179,7 @@ Every search also reads the current ratings (up to 30 More like this and 10 Less
 
 **Special modes:**
 - `"why not X?"` — traces a title through the pipeline and explains exactly where it was filtered
-- `"abandoned"` queries — checks watch history for partial viewing and advises whether to continue
+- `"title_verdict"` queries ("would I like X", "should I finish X") — one short answer about one title, from its watch history, season count, status, rating and where to watch it
 
 ### Mood Match Wizard (`recommender/wizard.py`, `recommender/wizard_flow.py`)
 
@@ -244,7 +244,7 @@ Streaming provider names are consolidated server-side (`_consolidate_providers()
 
 ### LLM Abstraction (`recommender/llm.py`)
 
-ABC-based `LLMClient` with `AnthropicClient`, `GeminiClient`, and `OpenAIClient` (which also serves `local`, any OpenAI-compatible endpoint such as Ollama). Call sites use roles instead of model names:
+ABC-based `LLMClient` with `AnthropicClient`, `GeminiClient`, and `OpenAIClient` (which also serves `local`, any OpenAI-compatible endpoint such as Ollama, and `tollfree`, the local subscription service). Call sites use roles instead of model names:
 - `role="fast"` — enrichment (high volume, simple descriptions)
 - `role="reason"` — intent parsing, ranking, taste profile, suggestions (complex reasoning)
 

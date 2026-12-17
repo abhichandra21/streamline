@@ -1,6 +1,7 @@
 """Flask web UI for Streamline — taste profile dashboard, watch history, and recommendation search."""
 
 import csv
+import functools
 import hmac
 import importlib
 import io
@@ -10,25 +11,28 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 from copy import copy, deepcopy
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
 import yaml
-from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
+from flask import (Flask, Response, abort, jsonify, redirect, render_template, request,
+                   send_from_directory, session, url_for)
 from markupsafe import Markup, escape
 
 import config
+from recommender import backup
 from recommender import history as query_history
 from recommender import imdb_ratings
 from recommender import language_catalog
-from recommender import plex
+from recommender import arr, plex
 from recommender import show_tracker
 from recommender import setup_runs
 from recommender import user_store
@@ -40,7 +44,9 @@ from recommender.jobs import registry as job_registry
 from recommender.llm import create_client
 from recommender.log import setup_logging
 from recommender.enricher import enrichment_key_from_parts
-from recommender.query_engine import RecommendContext, ask, attach_imdb_ratings, _safe_query_intent
+from recommender.query_engine import (
+    RecommendContext, ask, attach_imdb_ratings, _canonical_provider, _safe_query_intent,
+)
 from recommender import loved_it
 from recommender import wizard
 from recommender import wizard_flow
@@ -89,6 +95,13 @@ IMDB_REFRESH_CHECK_SECONDS = 3600
 _imdb_job_id: str | None = None
 _imdb_next_check_at = 0.0
 _imdb_job_lock = threading.Lock()
+
+# Daily backups: a background thread checks hourly while the app runs, and the
+# Settings button starts one at once. One backup job at a time.
+BACKUP_CHECK_SECONDS = 3600
+_backup_job_id: str | None = None
+_backup_job_lock = threading.Lock()
+_backup_timer_started = False
 
 # One language-list build at a time, started when Find asks for a language
 # whose saved list is missing or a day old. Same hourly check as IMDb ratings.
@@ -255,14 +268,20 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
     items = []
     us = _load_user_state()
     for r in results:
-        meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
-        poster = _get_poster_url(meta.tmdb_id, r.content_type) if meta else None
+        # A ranked pick carries its own TMDB ID; searching by title could land
+        # on another title with the same name. Picks without one (title
+        # verdicts, "why not") still fall back to the title search.
+        tmdb_id_val = getattr(r, "tmdb_id", None)
+        if not tmdb_id_val:
+            meta = ctx.tmdb_client.get_metadata(r.title, r.content_type)
+            tmdb_id_val = meta.tmdb_id if meta else None
+        poster = _get_poster_url(tmdb_id_val, r.content_type) if tmdb_id_val else None
         tmdb_url = ""
         imdb_url = ""
-        if meta:
+        if tmdb_id_val:
             tmdb_type = "tv" if r.content_type == "tv" else "movie"
-            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{meta.tmdb_id}"
-            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{meta.tmdb_id}.json"
+            tmdb_url = f"https://www.themoviedb.org/{tmdb_type}/{tmdb_id_val}"
+            cache_path = Path(config.CACHE_DIR) / r.content_type / f"{tmdb_id_val}.json"
             if cache_path.exists():
                 raw = json.loads(cache_path.read_text())
                 imdb_id = raw.get("imdb_id")
@@ -271,7 +290,6 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             if not imdb_url:
                 from urllib.parse import quote
                 imdb_url = f"https://www.imdb.com/find/?q={quote(r.title)}"
-        tmdb_id_val = meta.tmdb_id if meta else None
         state = _title_state(r.title, r.content_type, us, tmdb_id_val)
         items.append({
             "title": r.title,
@@ -281,12 +299,14 @@ def _build_result_items(results: list, ctx: RecommendContext) -> list[dict]:
             "rating_source": r.rating_source,
             "genres": r.genres[:3],
             "explanation": r.explanation,
-            "streaming_providers": _consolidate_providers(r.streaming_providers)[:4],
+            "streaming_providers": _with_plex(
+                _consolidate_providers(r.streaming_providers)[:4], tmdb_id_val, r.content_type),
             "poster": poster,
             "tmdb_url": tmdb_url,
             "imdb_url": imdb_url,
             "tmdb_id": tmdb_id_val,
             "user_state": state,
+            "not_on_platforms": list(getattr(r, "not_on_platforms", []) or []),
         })
     return items
 
@@ -435,6 +455,34 @@ def _ensure_imdb_refresh() -> None:
             imdb_ratings.refresh, config.IMDB_RATINGS_DB_PATH,
             label=imdb_ratings.REFRESH_JOB_LABEL,
         )
+
+
+def _start_backup(force: bool = False) -> str | None:
+    """Start a backup job when one is due (or forced); returns the running job's id."""
+    global _backup_job_id
+    with _backup_job_lock:
+        if _backup_job_id:
+            current = job_registry.get(_backup_job_id)
+            if current and current.status in ("pending", "running"):
+                return _backup_job_id
+        if not force and not backup.is_due():
+            return None
+        _backup_job_id = job_registry.submit(backup.make_backup, label=backup.JOB_LABEL)
+        return _backup_job_id
+
+
+def _backup_timer() -> None:
+    while True:
+        try:
+            _start_backup()
+        except Exception:
+            log.exception("Failed to start the daily backup")
+        time.sleep(BACKUP_CHECK_SECONDS)
+
+
+def _backup_running() -> bool:
+    current = job_registry.get(_backup_job_id) if _backup_job_id else None
+    return bool(current and current.status in ("pending", "running"))
 
 
 def _run_language_build(language: str, job=None) -> int:
@@ -775,6 +823,23 @@ def _inject_csrf() -> dict:
     return {"csrf_token": _get_csrf_token()}
 
 
+@functools.cache
+def _app_version() -> str:
+    """The running version: set by the Docker build, else from git, else "unknown"."""
+    version = os.environ.get("STREAMLINE_VERSION", "").strip()
+    if not version:
+        try:
+            version = subprocess.run(
+                # The git checkout holding the code, which is not the app home.
+                ["git", "describe", "--tags", "--always"], cwd=Path(config.__file__).parent,
+                capture_output=True, text=True, timeout=5, check=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            version = ""
+    # The Docker build passes the full commit; seven characters are enough to tell builds apart.
+    return re.sub(r"\b([0-9a-f]{7})[0-9a-f]{33}\b", r"\1", version) or "unknown"
+
+
 @app.context_processor
 def _inject_footer() -> dict:
     provider = config.LLM_PROVIDER
@@ -784,6 +849,7 @@ def _inject_footer() -> dict:
         "footer_provider": provider,
         "footer_model": reason_model,
         "footer_profile_built_at": _profile_built_at(),
+        "footer_version": _app_version(),
     }
 
 
@@ -824,6 +890,16 @@ def _plex_webhook_token_valid() -> bool:
     if not token or not supplied:
         return False
     return hmac.compare_digest(supplied.encode(), token.encode())
+
+
+@app.before_request
+def _start_backup_timer() -> None:
+    """Start the daily backup thread with the first request (gunicorn and the dev server alike)."""
+    global _backup_timer_started
+    if _backup_timer_started or app.testing:
+        return
+    _backup_timer_started = True
+    threading.Thread(target=_backup_timer, daemon=True, name="backup-timer").start()
 
 
 @app.before_request
@@ -900,6 +976,65 @@ def _get_plex_client() -> plex.PlexClient | None:
         return _plex_client
 
 
+PLEX_LIBRARY_MAX_AGE_SECONDS = 600
+PLEX_LIBRARY_RETRY_SECONDS = 60
+
+# The TMDB IDs in the Plex library and the server's name, kept in memory. One
+# gunicorn worker serves every page and the webhook, so this one copy is shared.
+# "ids" is None until a fetch works; "failed_at" holds the time of the last
+# failed fetch.
+_plex_library: dict = {"ids": None, "name": "Plex", "fetched_at": 0.0, "failed_at": None}
+_plex_library_lock = threading.Lock()
+
+
+def _plex_library_ids() -> dict[str, set[int]] | None:
+    """TMDB IDs in the Plex library by content type, or None when unknown.
+
+    Fetches again once the copy is 10 minutes old, and waits 1 minute after a
+    failed fetch. A failed refetch keeps the last good copy.
+    """
+    client = _get_plex_client()
+    if client is None:
+        return None
+    with _plex_library_lock:
+        now = time.monotonic()
+        state = _plex_library
+        if state["ids"] is not None and now - state["fetched_at"] < PLEX_LIBRARY_MAX_AGE_SECONDS:
+            return state["ids"]
+        if state["failed_at"] is not None and now - state["failed_at"] < PLEX_LIBRARY_RETRY_SECONDS:
+            return state["ids"]
+        try:
+            name = client.server_name()
+            state["ids"] = client.library_tmdb_ids()
+            state["name"] = name
+            state["fetched_at"] = now
+            state["failed_at"] = None
+        except plex.PlexError as exc:
+            log.warning("Failed to read the Plex library: %s", exc)
+            state["failed_at"] = now
+        return state["ids"]
+
+
+def _clear_plex_library() -> None:
+    with _plex_library_lock:
+        _plex_library.update(ids=None, name="Plex", fetched_at=0.0, failed_at=None)
+
+
+def _with_plex(providers: list[str], tmdb_id: int | None, content_type: str | None) -> list[str]:
+    """Put the Plex server's name first when the title is in its library, within the four slots.
+
+    The name is the server's own, so it never collides with TMDB's separate
+    "Plex" streaming service, which stays in the list as its own entry.
+    """
+    if not (tmdb_id and content_type):
+        return providers
+    ids = _plex_library_ids()
+    if ids is None or tmdb_id not in ids.get(content_type, ()):
+        return providers
+    label = _plex_library["name"]
+    return [label] + [name for name in providers if name != label][:3]
+
+
 @app.route(PLEX_WEBHOOK_PATH, methods=["POST"])
 def plex_webhook() -> Response | tuple:
     if not _plex_webhook_token_valid():
@@ -917,6 +1052,8 @@ def plex_webhook() -> Response | tuple:
     except sqlite3.Error:
         log.exception("Failed to save a Plex play")
         return "Failed to save the play", 500
+    if payload.get("event") == plex.LIBRARY_NEW_EVENT:
+        _clear_plex_library()
     return jsonify(result)
 
 
@@ -955,6 +1092,10 @@ def _cluster_posters(titles: list[str], by_title: dict[str, dict], limit: int) -
         if len(posters) >= limit:
             break
     return posters
+
+
+_PROFILE_NOTE_HEADING = re.compile(
+    r"^(?:clusters?|cluster overview|count check|summary|overview)\s*(?:\(.*\))?\s*:?$", re.IGNORECASE)
 
 
 def _dashboard_clusters(taste_profile: str, structured_profile: dict | None,
@@ -999,7 +1140,8 @@ def _dashboard_clusters(taste_profile: str, structured_profile: dict | None,
                 clusters.append(current_cluster)
             heading = line[3:].strip()
             heading = re.sub(r'^CLUSTER\s+[A-Z0-9]+:\s*', '', heading)
-            current_cluster = {"heading": heading, "body": ""}
+            # The AI's working notes ("Count check", "Clusters (largest first)") are not tastes.
+            current_cluster = None if _PROFILE_NOTE_HEADING.match(heading) else {"heading": heading, "body": ""}
         elif current_cluster is not None:
             stripped = line.strip()
             if stripped == '---' or stripped.startswith('**Strength:'):
@@ -1050,6 +1192,28 @@ def dashboard() -> str:
         posters=posters,
         recent_queries=recent_queries,
     )
+
+
+# Exports whose watches carry real dates; Max has none, so its age can't be told.
+_DATED_EXPORTS = ("netflix", "prime", "apple_tv", "disney")
+EXPORT_AGING_DAYS = 14
+EXPORT_STALE_DAYS = 60
+
+
+def _export_ages(today: date | None = None) -> list[dict]:
+    """How old each dated export is, judged by the newest watch in it, oldest first."""
+    today = today or date.today()
+    newest = event_store.newest_watch_by_provider(config.EVENT_DB_PATH, list(_DATED_EXPORTS))
+    ages = []
+    for provider, stamp in newest.items():
+        newest_date = date.fromisoformat(stamp[:10])
+        days_old = max((today - newest_date).days, 0)
+        level = ("stale" if days_old > EXPORT_STALE_DAYS
+                 else "aging" if days_old >= EXPORT_AGING_DAYS else "fresh")
+        ages.append({"provider": provider, "label": PLATFORM_LABELS.get(provider, provider),
+                     "newest": newest_date.isoformat(), "days_old": days_old, "level": level})
+    ages.sort(key=lambda age: -age["days_old"])
+    return ages
 
 
 @app.route("/history")
@@ -1136,25 +1300,26 @@ def history() -> str:
     if platform_filter:
         entries = [e for e in entries if platform_filter in (e.get("platforms") or [])]
 
+    # Real watch dates only: downloads-list, Max and Seen It titles carry the
+    # time setup ran, so without a real play they show no date and sort last.
+    played = event_store.last_played(config.EVENT_DB_PATH)
+
+    # Plex's index date may be a pre-cutoff test scrobble; its real plays come from last_played.
+    undated = LIST_PLATFORMS | event_store.UNDATED_PROVIDERS | {"plex"}
+
+    def _watched_on(e: dict) -> str:
+        ct = e.get("content_type", "tv")
+        other = "movie" if ct == "tv" else "tv"
+        # Real plays, plus the date a watch was marked in the app ("" for Seen It).
+        real = max(played.get((e["title"], ct)) or played.get((e["title"], other)) or "",
+                   e.get("archive_watched_at") or "")
+        platforms = e.get("index_platforms", e.get("platforms") or [])
+        # With only dated sources, the index date is real and covers merged aliases.
+        if platforms and not any(p in undated for p in platforms):
+            return max(real, e.get("index_last_watched", e.get("last_watched")) or "")
+        return real
+
     if sort == "recent":
-        # Most recently watched first, by real plays only: downloads-list and Seen It
-        # titles carry the time setup ran, so without a real play they sort last.
-        played = event_store.last_played(config.EVENT_DB_PATH)
-
-        # Plex's index date may be a pre-cutoff test scrobble; its real plays come from last_played.
-        undated = LIST_PLATFORMS | event_store.UNDATED_PROVIDERS | {"plex"}
-
-        def _watched_on(e: dict) -> str:
-            ct = e.get("content_type", "tv")
-            other = "movie" if ct == "tv" else "tv"
-            # Real plays, plus the date a watch was marked in the app ("" for Seen It).
-            real = max(played.get((e["title"], ct)) or played.get((e["title"], other)) or "",
-                       e.get("archive_watched_at") or "")
-            platforms = e.get("index_platforms", e.get("platforms") or [])
-            # With only dated sources, the index date is real and covers merged aliases.
-            if platforms and not any(p in undated for p in platforms):
-                return max(real, e.get("index_last_watched", e.get("last_watched")) or "")
-            return real
         entries.sort(key=_watched_on, reverse=True)
     elif sort == "za":
         entries.sort(key=lambda e: e["title"].lower(), reverse=True)
@@ -1188,7 +1353,7 @@ def history() -> str:
                       if e.get("tmdb_id") else None,
             "rating": us.get_rating(m),
             "platforms": e.get("platforms") or [],
-            "last_watched": e.get("last_watched") or "",
+            "last_watched": _watched_on(e),
         })
 
     # A followed show counts as loved, as on Rate It, unless it has a rating of its own.
@@ -1241,6 +1406,7 @@ def history() -> str:
         page=page,
         total_pages=total_pages,
         per_page=per_page,
+        export_ages=_export_ages(),
     )
 
 
@@ -2377,7 +2543,8 @@ def title_detail(tmdb_id: int) -> str:
         meta=meta, description=description, overview=overview,
         tmdb_id=tmdb_id, ct=ct, poster=poster, user_state=state,
         tracking=_title_tracking_state(tmdb_id, ct),
-        streaming_providers=_streaming_providers(tmdb_id, ct, ctx.tmdb_client) if meta else [],
+        streaming_providers=_with_plex(
+            _streaming_providers(tmdb_id, ct, ctx.tmdb_client), tmdb_id, ct) if meta else [],
     )
 
 
@@ -2438,7 +2605,8 @@ def _title_state(title: str, content_type: str, us: "UserStateIndex",
     }
 
 
-def _watchlist_saved_fragment(title: str, ct: str, tmdb_id: int | None, target_id: str) -> str:
+def _watchlist_saved_fragment(title: str, ct: str, tmdb_id: int | None, target_id: str,
+                              source_query: str = "") -> str:
     """HTML fragment: 'Saved ×' toggle, used when saving from searches history."""
     csrf = _get_csrf_token()
     t = escape(title)
@@ -2453,12 +2621,14 @@ def _watchlist_saved_fragment(title: str, ct: str, tmdb_id: int | None, target_i
         f'<input type="hidden" name="content_type" value="{escape(ct)}">'
         f'<input type="hidden" name="tmdb_id" value="{tmdb_val}">'
         f'<input type="hidden" name="target_id" value="{tid}">'
+        f'<input type="hidden" name="source_query" value="{escape(source_query)}">'
         f'<button type="submit" class="mono" style="font-size:0.55rem; background:none; border:none; cursor:pointer; color:var(--muted); padding:0 2px;" title="Remove from watchlist">&times;</button>'
         f'</form></span>'
     )
 
 
-def _watchlist_save_fragment(title: str, ct: str, tmdb_id: int | None, target_id: str) -> str:
+def _watchlist_save_fragment(title: str, ct: str, tmdb_id: int | None, target_id: str,
+                             source_query: str = "") -> str:
     """HTML fragment: '+ Save' toggle, returned after unsaving from searches history."""
     csrf = _get_csrf_token()
     t = escape(title)
@@ -2473,6 +2643,7 @@ def _watchlist_save_fragment(title: str, ct: str, tmdb_id: int | None, target_id
         f'<input type="hidden" name="tmdb_id" value="{tmdb_val}">'
         f'<input type="hidden" name="mode" value="toggle">'
         f'<input type="hidden" name="target_id" value="{tid}">'
+        f'<input type="hidden" name="source_query" value="{escape(source_query)}">'
         f'<button type="submit" class="mono result-link" style="background:none; border:none; cursor:pointer; padding:0;">+ Save</button>'
         f'</form></span>'
     )
@@ -2490,36 +2661,6 @@ PLATFORM_LABELS = {
     "hbo": "HBO Max",
     "manual": "Manual",
 }
-
-
-# Brand grouping for granular TMDB streaming-provider names (consolidates
-# ad-supported tiers, channel resells, and aliases). Mirrors the client-side
-# canonicalProvider() on the Searches page.
-_PROVIDER_SUFFIXES = (" with ads", " amazon channel", " apple tv channel",
-                      " roku premium channel")
-_PROVIDER_BRANDS = (
-    ("netflix", "Netflix"),
-    ("amazon prime", "Amazon Prime Video"),
-    ("prime video", "Amazon Prime Video"),
-    ("disney", "Disney+"),
-    ("paramount", "Paramount+"),
-    ("britbox", "BritBox"),
-    ("acorn", "Acorn TV"),
-    ("apple tv", "Apple TV+"),
-    ("hulu", "Hulu"),
-    ("peacock", "Peacock"),
-)
-
-
-def _canonical_provider(raw: str) -> str:
-    low = (raw or "").strip().lower()
-    for suffix in _PROVIDER_SUFFIXES:
-        if low.endswith(suffix):
-            low = low[: -len(suffix)].strip()
-    for keyword, label in _PROVIDER_BRANDS:
-        if keyword in low:
-            return label
-    return low.title()
 
 
 def _consolidate_providers(names: list[str]) -> list[str]:
@@ -2598,6 +2739,7 @@ def _decorate_saved_item(item: dict, ctx) -> None:
         except Exception:
             meta = None
     if meta is None:
+        item["streaming_providers"] = _with_plex([], tmdb_id, ct)
         return
     attach_imdb_ratings([meta], tmdb)
     item["vote_average"] = meta.rating or 0.0
@@ -2620,6 +2762,7 @@ def _decorate_saved_item(item: dict, ctx) -> None:
                 tmdb_id, ct, config.WATCH_REGION, config.PROVIDERS_CACHE_DIR))[:4]
     except Exception:
         item["streaming_providers"] = []
+    item["streaming_providers"] = _with_plex(item["streaming_providers"], tmdb_id, ct)
 
 
 @app.route("/watchlist")
@@ -2631,9 +2774,12 @@ def watchlist_page() -> str:
         ctx = _get_context()
     except Exception:
         ctx = None
+    sends = user_store.load_arr_sends(config.EVENT_DB_PATH)
     for item in items:
         _decorate_saved_item(item, ctx)
-    return render_template("watchlist.html", items=items)
+        record = sends.get((item["content_type"], item["tmdb_id"]))
+        item["send"] = _recorded_send(record) if record else None
+    return render_template("watchlist.html", items=items, arr_enabled=_arr_enabled())
 
 
 @app.route("/watchlist/export")
@@ -2681,12 +2827,14 @@ def watchlist_save():
     if not title:
         return "Missing title", 400
     _ensure_user_store_once()
-    user_store.save_title(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id)
+    # The search the title came from, kept to remind you why you saved it (#73).
+    source_query = (request.form.get("source_query") or "").strip()[:300]
+    user_store.save_title(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id, source_query=source_query)
     back = _local_redirect_target()
     if back:
         return redirect(back)
     if mode == "toggle" and target_id:
-        return _watchlist_saved_fragment(title, ct, tmdb_id, target_id)
+        return _watchlist_saved_fragment(title, ct, tmdb_id, target_id, source_query)
     return '<span class="mono" style="font-size:0.58rem; color:var(--yours);">Saved</span>'
 
 
@@ -2703,7 +2851,9 @@ def watchlist_unsave():
     back = _local_redirect_target()
     if back:
         return redirect(back)
-    return _watchlist_save_fragment(title, ct, tmdb_id, target_id)
+    # Carried through so saving again from the same search keeps it.
+    source_query = (request.form.get("source_query") or "").strip()[:300]
+    return _watchlist_save_fragment(title, ct, tmdb_id, target_id, source_query)
 
 
 @app.route("/watchlist/dismiss", methods=["POST"])
@@ -2730,6 +2880,14 @@ def watchlist_remove() -> str:
     return ""
 
 
+def _widget_uid(prefix: str, title: str, content_type: str, tmdb_id: int | None) -> str:
+    """Element id for a title's rating widget. Two cards can share a title
+    (Fargo the show and the film), so the type and TMDB ID are part of it;
+    a shared id would let a click under one card swap in, and later save,
+    the other title."""
+    return f"{prefix}-{hash((title, content_type, tmdb_id)) & 0xFFFFFF:06x}"
+
+
 @app.route("/watchlist/watched", methods=["POST"])
 def watchlist_watched() -> str:
     title = (request.form.get("title") or "").strip()
@@ -2739,9 +2897,88 @@ def watchlist_watched() -> str:
         return "Missing title", 400
     _ensure_user_store_once()
     user_store.mark_watched_from_watchlist(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id)
-    uid = f"wl-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("wl", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid, context="watchlist")
+
+
+# ── Send to Radarr / Sonarr ───────────────────────────────────────────────────
+
+def _arr_client(content_type: str) -> arr.ArrClient | None:
+    """Radarr for a film, Sonarr for a show; None when that service has no URL and key saved."""
+    if content_type == "movie":
+        return arr.radarr_client(config.RADARR_URL, config.RADARR_API_KEY)
+    return arr.sonarr_client(config.SONARR_URL, config.SONARR_API_KEY)
+
+
+def _arr_enabled() -> dict[str, bool]:
+    return {"movie": _arr_client("movie") is not None, "tv": _arr_client("tv") is not None}
+
+
+def _arr_destination(content_type: str) -> tuple[str, str]:
+    """The saved root folder and quality profile for a service; blank means the service's first."""
+    saved = config.ARR_SETTINGS.get("radarr" if content_type == "movie" else "sonarr") or {}
+    return saved.get("root_folder") or "", saved.get("quality_profile") or ""
+
+
+def _recorded_send(record: dict) -> dict:
+    """A saved send as the card shows it after a reload: what happened and on which day."""
+    try:
+        sent_on = datetime.fromisoformat(record["sent_at"]).astimezone().strftime("%b %-d")
+    except (TypeError, ValueError):
+        sent_on = ""
+    return {"kind": record["result"], "message": "", "open_url": record["open_url"], "sent_on": sent_on}
+
+
+@app.route("/watchlist/send", methods=["POST"])
+def watchlist_send() -> str:
+    """Add a watchlist title to Radarr or Sonarr and redraw its card with what happened."""
+    title = (request.form.get("title") or "").strip()
+    ct = request.form.get("content_type", "tv")
+    tmdb_id = request.form.get("tmdb_id", type=int)
+    card_id = request.form.get("card_id", "")
+    if not title or not tmdb_id or not card_id:
+        return "Missing title", 400
+    _ensure_user_store_once()
+    item = next((i for i in user_store.list_saved_titles(config.EVENT_DB_PATH, status="watchlist")
+                 if i["content_type"] == ct and i["tmdb_id"] == tmdb_id), None)
+    if item is None:
+        return "Not on the watchlist", 404
+    try:
+        ctx = _get_context()
+    except Exception:
+        ctx = None
+    _decorate_saved_item(item, ctx)
+
+    client = _arr_client(ct)
+    if client is None:
+        send = {"kind": "error", "message": "Add the URL and API key in Settings first.", "open_url": ""}
+    else:
+        root_folder, quality_profile = _arr_destination(ct)
+        try:
+            if ct == "movie":
+                result = client.add_movie(item["title"], tmdb_id, root_folder, quality_profile)
+            else:
+                if ctx is None:
+                    raise arr.ArrError("TMDB lookup is unavailable. Check your TMDB settings and try again.")
+                try:
+                    external_ids = ctx.tmdb_client.fetch_tv_external_ids(tmdb_id)
+                except requests.RequestException as exc:
+                    raise arr.ArrError("TMDB lookup failed. Try again in a moment.") from exc
+                tvdb_id = (external_ids or {}).get("tvdb_id")
+                if not tvdb_id:
+                    raise arr.ArrError(f"TMDB has no TheTVDB ID for {item['title']}, which Sonarr needs.")
+                result = client.add_series(item["title"], tvdb_id, root_folder, quality_profile)
+            kind = "exists" if result.already_there else "sent"
+            user_store.record_arr_send(config.EVENT_DB_PATH, ct, tmdb_id, client.name.lower(),
+                                       kind, result.open_url)
+            log.info("Send to %s for %s (%s %s): %s", client.name, item["title"], ct, tmdb_id, kind)
+            send = {"kind": kind, "message": "", "open_url": result.open_url}
+        except arr.ArrError as exc:
+            log.warning("Send to %s failed for %s: %s", client.name, item["title"], exc)
+            send = {"kind": "error", "message": str(exc), "open_url": ""}
+    return render_template("_watchlist_card.html", item=item, card_id=card_id, send=send,
+                           arr_enabled=_arr_enabled())
 
 
 # ── Archive routes ────────────────────────────────────────────────────────────
@@ -2773,7 +3010,7 @@ def archive_add() -> str:
             pass
     user_store.add_to_archive(config.EVENT_DB_PATH, title, ct, tmdb_id=tmdb_id, source="web")
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
 
@@ -2798,6 +3035,17 @@ def classics_seen() -> str:
 
 @app.route("/archive/resolve", methods=["POST"])
 def archive_resolve() -> str:
+    return _resolve_title("archive")
+
+
+@app.route("/watchlist/resolve", methods=["POST"])
+def watchlist_resolve() -> str:
+    """Add title on the Watchlist: the Archive's TMDB match picker, saving to the Watchlist."""
+    return _resolve_title("watchlist")
+
+
+def _resolve_title(target: str) -> str:
+    """Render the TMDB match picker for a typed title; `target` is "archive" or "watchlist"."""
     title = (request.form.get("title") or "").strip()
     ct = request.form.get("content_type", "tv")
     if not title:
@@ -2806,7 +3054,7 @@ def archive_resolve() -> str:
 
     if not config.TMDB_API_KEY:
         return render_template(
-            "_archive_disambiguate.html", title=title, content_type=ct,
+            "_archive_disambiguate.html", title=title, content_type=ct, target=target,
             api_key_missing=True, both_failed=False,
             hinted_type_failed=False, alternate_type_failed=False, candidates=[],
         )
@@ -2850,7 +3098,7 @@ def archive_resolve() -> str:
         })
 
     return render_template(
-        "_archive_disambiguate.html", title=title, content_type=ct,
+        "_archive_disambiguate.html", title=title, content_type=ct, target=target,
         api_key_missing=False,
         both_failed=result.hinted_type_failed and result.alternate_type_failed,
         hinted_type_failed=result.hinted_type_failed,
@@ -2875,19 +3123,7 @@ def archive_confirm() -> str:
     elif resolution in ("add", "mark_watched"):
         if tmdb_id is None:
             return "Missing tmdb_id", 400
-        final_title = title
-        if config.TMDB_API_KEY:
-            from recommender.tmdb_client import TmdbClient
-            tmdb = TmdbClient(api_key=config.TMDB_API_KEY, cache_dir=config.CACHE_DIR)
-            data = tmdb._load_cache(ct, tmdb_id)
-            if not data:
-                try:
-                    data = tmdb._fetch_details(tmdb_id, ct)
-                    tmdb._save_cache(ct, tmdb_id, data)
-                except Exception:
-                    data = None
-            if data:
-                final_title = data.get("name") or data.get("title") or title
+        final_title = _tmdb_canonical_title(title, ct, tmdb_id)
         if resolution == "mark_watched":
             user_store.mark_watched_from_watchlist(config.EVENT_DB_PATH, final_title, ct, tmdb_id=tmdb_id)
         else:
@@ -2896,9 +3132,54 @@ def archive_confirm() -> str:
         return "Invalid resolution", 400
 
     Path(config.PROFILE_STALE_FLAG).touch()
-    uid = f"aa-{hash(final_title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("aa", final_title, ct, tmdb_id)
     return render_template("_rating_prompt.html", title=final_title, content_type=ct,
                            tmdb_id=tmdb_id, uid=uid)
+
+
+@app.route("/watchlist/confirm", methods=["POST"])
+def watchlist_confirm() -> Response | tuple[str, int]:
+    """Save the match picked in the Watchlist's Add title picker, then reload the Watchlist."""
+    resolution = request.form.get("resolution")
+    title = (request.form.get("title") or "").strip()
+    ct = request.form.get("content_type", "tv")
+    tmdb_id = request.form.get("tmdb_id", type=int)
+    if not title:
+        return "Missing title", 400
+    _ensure_user_store_once()
+
+    if resolution == "unmatched":
+        tmdb_id = None
+        final_title = title
+    elif resolution == "add":
+        if tmdb_id is None:
+            return "Missing tmdb_id", 400
+        final_title = _tmdb_canonical_title(title, ct, tmdb_id)
+    else:
+        return "Invalid resolution", 400
+
+    user_store.save_title(config.EVENT_DB_PATH, final_title, ct, tmdb_id=tmdb_id)
+    resp = Response("")
+    resp.headers["HX-Refresh"] = "true"
+    return resp
+
+
+def _tmdb_canonical_title(title: str, ct: str, tmdb_id: int) -> str:
+    """TMDB's own name for the picked match, caching its details so the poster shows at once."""
+    if not config.TMDB_API_KEY:
+        return title
+    from recommender.tmdb_client import TmdbClient
+    tmdb = TmdbClient(api_key=config.TMDB_API_KEY, cache_dir=config.CACHE_DIR)
+    data = tmdb._load_cache(ct, tmdb_id)
+    if not data:
+        try:
+            data = tmdb._fetch_details(tmdb_id, ct)
+            tmdb._save_cache(ct, tmdb_id, data)
+        except Exception:
+            data = None
+    if data:
+        return data.get("name") or data.get("title") or title
+    return title
 
 
 @app.route("/archive/rate", methods=["POST"])
@@ -2917,7 +3198,7 @@ def archive_rate() -> str:
     if context == "watchlist":
         return ""
     current = None if rating == "clear" else rating
-    uid = f"rt-{hash(title) & 0xFFFFFF:06x}"
+    uid = _widget_uid("rt", title, ct, tmdb_id)
     return render_template("_rating_state.html", title=title, content_type=ct,
                            tmdb_id=tmdb_id, current_rating=current, uid=uid)
 
@@ -2932,11 +3213,11 @@ def healthz():
     index_path = Path(config.WATCH_INDEX_PATH)
     profile_path = Path(config.TASTE_PROFILE_PATH)
     if not index_path.exists() or not profile_path.exists():
-        return jsonify({"status": "not ready", "reason": "setup not run"}), 503
+        return jsonify({"status": "not ready", "reason": "setup not run", "version": _app_version()}), 503
     running = job_registry.running_jobs()
     if running:
-        return jsonify({"status": "busy", "running_jobs": len(running)}), 200
-    return jsonify({"status": "ok"}), 200
+        return jsonify({"status": "busy", "running_jobs": len(running), "version": _app_version()}), 200
+    return jsonify({"status": "ok", "version": _app_version()}), 200
 
 
 def _resolve_log_path(log_name: str | None) -> tuple[str, Path]:
@@ -3064,6 +3345,7 @@ _SETTINGS_DEFAULTS = {
         "anthropic": {"fast": "claude-haiku-4-5-20251001", "reason": "claude-sonnet-5-5"},
         "gemini": {"fast": "gemini-2.5-flash", "reason": "gemini-2.5-flash"},
         "openai": {"fast": "gpt-4.1-mini", "reason": "gpt-4.1", "base_url": None},
+        "tollfree": {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5"},
     },
     "llm": {
         "timeout_fast": 30, "timeout_reason": 60,
@@ -3107,7 +3389,8 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _local_config_path() -> Path:
-    return _CONFIG_PATH.with_name("config.local.yaml")
+    # Under the app home (STREAMLINE_HOME), not next to the shipped config.yaml.
+    return Path(config.LOCAL_CONFIG_PATH)
 
 
 def _load_config_yaml() -> dict:
@@ -3177,9 +3460,13 @@ _KEY_LABELS = {
     "PLEX_URL": "Plex server URL",
     "PLEX_TOKEN": "Plex token",
     "PLEX_WEBHOOK_TOKEN": "Plex webhook token",
+    "RADARR_URL": "Radarr address",
+    "RADARR_API_KEY": "Radarr API key",
+    "SONARR_URL": "Sonarr address",
+    "SONARR_API_KEY": "Sonarr API key",
 }
 # Not secret, so the page shows it in full.
-_PLAIN_KEYS = {"PLEX_URL"}
+_PLAIN_KEYS = {"PLEX_URL", "RADARR_URL", "SONARR_URL"}
 
 
 def _settings_keys() -> list[dict]:
@@ -3223,12 +3510,13 @@ _WATCH_EXPORTS = (
     ("netflix", "Netflix"), ("prime", "Prime Video"), ("apple_tv", "Apple TV"),
     ("disney", "Disney+"), ("hbo", "Max (HBO)"),
 )
-_REPO_ROOT = Path(config.__file__).parent
+# The checkout by default, or the STREAMLINE_HOME folder when one is selected.
+_APP_HOME = Path(config.APP_HOME)
 
 
-def _repo_relative(path: str) -> str:
+def _app_relative(path: str) -> str:
     try:
-        return str(Path(path).relative_to(_REPO_ROOT))
+        return str(Path(path).relative_to(_APP_HOME))
     except ValueError:
         return path
 
@@ -3241,8 +3529,8 @@ def _settings_exports() -> list[dict]:
         paths = config.PLATFORM_PATHS.get(provider) or []
         rows.append({
             "provider": provider, "label": label,
-            "paths": [_repo_relative(path) for path in paths],
-            "missing": [_repo_relative(path) for path in paths if not Path(path).exists()],
+            "paths": [_app_relative(path) for path in paths],
+            "missing": [_app_relative(path) for path in paths if not Path(path).exists()],
             "event_count": counts.get(provider, {}).get("event_count", 0),
         })
     return rows
@@ -3254,14 +3542,14 @@ def _parse_exports(form, exports: list[dict]) -> dict[str, list[str] | None]:
     Refuses an export path outside data/ or that does not exist, and turning
     off a provider whose events are saved: the next rebuild would delete them.
     """
-    data_dir = os.path.join(os.path.realpath(_REPO_ROOT), "data")
+    data_dir = os.path.join(os.path.realpath(_APP_HOME), "data")
     platform_paths = {}
     for row in exports:
         raw = form.get(f"export_{row['provider']}")
         if raw is None:
             continue
         paths = [line.strip() for line in raw.splitlines() if line.strip()]
-        if [str(_REPO_ROOT / path) for path in paths] == (config.PLATFORM_PATHS.get(row["provider"]) or []):
+        if [str(_APP_HOME / path) for path in paths] == (config.PLATFORM_PATHS.get(row["provider"]) or []):
             # Unchanged: a path that has gone missing must not block other settings.
             continue
         if not paths and row["event_count"]:
@@ -3323,6 +3611,8 @@ def _render_settings_page(
     rebuild_command: str | None = None,
     reload_deferred: bool = False,
     keys_saved: bool = False,
+    backup_saved: bool = False,
+    arr_saved: bool = False,
 ) -> str:
     resolved_cfg = _resolve_settings_config(cfg if cfg is not None else _load_config_yaml())
     return render_template(
@@ -3331,8 +3621,15 @@ def _render_settings_page(
         reload_deferred=reload_deferred,
         keys=_settings_keys(), keys_saved=keys_saved,
         exports=_settings_exports(), disney_profiles=", ".join(config.DISNEY_PROFILES),
+        netflix_profiles=", ".join(config.NETFLIX_PROFILES),
         is_set_up=_is_set_up(), checklist=_first_run_checklist(), setup_run=setup_runs.current(),
         rebuild_action=_REBUILD_ACTIONS.get(rebuild_command or ""),
+        backup_saved=backup_saved, backup_running=_backup_running(),
+        backup_status=backup.last_status(), backups=backup.list_backups(),
+        backup_settings={"keep": config.BACKUP_KEEP, "folder": config.BACKUP_FOLDER or "",
+                         "rclone_remote": config.BACKUP_RCLONE_REMOTE or ""},
+        rclone_installed=backup.rclone_installed(),
+        arr_saved=arr_saved, arr_services=_arr_services(),
     )
 
 
@@ -3438,6 +3735,8 @@ def settings_page() -> str:
         saved=saved, rebuild_command=rebuild_command,
         reload_deferred=reload_deferred,
         keys_saved=request.args.get("keys_saved") == "1",
+        backup_saved=request.args.get("backup_saved") == "1",
+        arr_saved=request.args.get("arr_saved") == "1",
     )
 
 
@@ -3458,6 +3757,114 @@ def settings_keys_save() -> Response:
         "settings_page", keys_saved="1",
         reload_deferred="0" if reload_applied else "1",
     ) + "#keys")
+
+
+# ── Settings: Radarr and Sonarr ───────────────────────────────────────────────
+
+_ARR_SERVICES = (("radarr", "Radarr", "movie"), ("sonarr", "Sonarr", "tv"))
+
+
+def _arr_choices(service: str, root_folders: list[str] | None = None,
+                 profiles: list[str] | None = None, message: str = "", ok: bool = False) -> dict:
+    """What the root folder and quality profile pickers show. Until the service has been
+    asked, the saved choice is the only option; it is kept in the list when the service no longer has it."""
+    content_type = "movie" if service == "radarr" else "tv"
+    label = "Radarr" if service == "radarr" else "Sonarr"
+    folder, profile = _arr_destination(content_type)
+    folders = list(root_folders if root_folders is not None else ([folder] if folder else []))
+    names = list(profiles if profiles is not None else ([profile] if profile else []))
+    if folder and folder not in folders:
+        folders.append(folder)
+    if profile and profile not in names:
+        names.append(profile)
+    return {"service": service, "label": label, "root_folders": folders, "profiles": names,
+            "selected_folder": folder, "selected_profile": profile, "message": message, "ok": ok}
+
+
+def _arr_services() -> list[dict]:
+    return [_arr_choices(service) for service, _label, _ct in _ARR_SERVICES]
+
+
+@app.route("/settings/arr/test", methods=["POST"])
+def settings_arr_test() -> str:
+    """Ask a service with the saved address and key, and answer with the pickers filled in."""
+    service = request.form.get("service", "")
+    if service not in {name for name, _label, _ct in _ARR_SERVICES}:
+        return "Unknown service", 400
+    client = _arr_client("movie" if service == "radarr" else "tv")
+    if client is None:
+        choices = _arr_choices(service, message="Save the address and API key under Keys first.")
+        return render_template("_arr_choices.html", **choices)
+    try:
+        version = client.status().get("version", "")
+        folders = [f["path"] for f in client.root_folders()]
+        profiles = [p["name"] for p in client.quality_profiles()]
+    except arr.ArrError as exc:
+        return render_template("_arr_choices.html", **_arr_choices(service, message=str(exc)))
+    message = f"Connected. {client.name} {version}, {len(folders)} root folders, {len(profiles)} quality profiles."
+    return render_template("_arr_choices.html", **_arr_choices(service, folders, profiles, message, ok=True))
+
+
+@app.route("/settings/arr", methods=["POST"])
+def settings_arr_save() -> Response:
+    """Save where each service puts what the watchlist sends it. Blank means its first."""
+    chosen = {
+        service: {
+            "root_folder": (request.form.get(f"{service}_root_folder") or "").strip(),
+            "quality_profile": (request.form.get(f"{service}_quality_profile") or "").strip(),
+        }
+        for service, _label, _ct in _ARR_SERVICES
+    }
+    _save_config_yaml({"arr": chosen})
+    reload_applied = _reload_app_config()
+    return redirect(url_for(
+        "settings_page", arr_saved="1",
+        reload_deferred="0" if reload_applied else "1",
+    ) + "#arr")
+
+
+@app.route("/settings/backups", methods=["POST"])
+def settings_backup_now() -> Response:
+    _start_backup(force=True)
+    return redirect(url_for("settings_page") + "#backups")
+
+
+@app.route("/settings/backups/places", methods=["POST"])
+def settings_backup_places() -> Response | str:
+    """Save where backups go. Blank fields turn that place off."""
+    folder = (request.form.get("backup_folder") or "").strip()
+    remote = (request.form.get("backup_rclone_remote") or "").strip()
+    try:
+        keep = _parse_int_field(request.form, "backup_keep", config.BACKUP_KEEP)
+        if not 1 <= keep <= 100:
+            raise ValueError("Keep must be between 1 and 100 backups.")
+        if folder and not (Path(folder).is_absolute() and Path(folder).is_dir()):
+            raise ValueError(f"{folder} is not a folder the server can see. Use its full path, "
+                             "and check the drive is mounted.")
+        if remote and ":" not in remote:
+            raise ValueError("The rclone remote needs its name and a colon, like gdrive:Streamline.")
+        if _local_config_path().is_dir():
+            raise ValueError("config.local.yaml is a folder, so settings can't be saved.")
+    except ValueError as exc:
+        return _render_settings_page(saved=False, error=str(exc))
+    _save_config_yaml({"backup": {"keep": keep, "folder": folder or None, "rclone_remote": remote or None}})
+    _reload_app_config()
+    return redirect(url_for("settings_page", backup_saved="1") + "#backups")
+
+
+@app.route("/settings/backups/status")
+def settings_backup_status() -> Response:
+    """Polled while a backup runs; reloads the page once it has finished."""
+    if _backup_running():
+        return Response(status=204)
+    return Response("", headers={"HX-Refresh": "true"})
+
+
+@app.route("/settings/backups/<name>")
+def settings_backup_download(name: str) -> Response:
+    if not backup.NAME_RE.match(name):
+        abort(404)
+    return send_from_directory(backup.BACKUP_DIR, name, as_attachment=True)
 
 
 @app.route("/settings", methods=["POST"])
@@ -3523,7 +3930,7 @@ def settings_save() -> str:
 
     cfg["provider"] = form.get("provider", "anthropic")
     cfg.setdefault("models", {})
-    for p in ["anthropic", "gemini", "openai"]:
+    for p in ["anthropic", "gemini", "openai", "tollfree"]:
         existing = cfg["models"].get(p, {})
         provider_cfg = {
             "fast": (form.get(f"{p}_fast") or existing.get("fast", "")).strip(),
@@ -3564,7 +3971,7 @@ def settings_save() -> str:
     if export_paths:
         platform_paths = cfg.setdefault("platform_paths", {})
         exports_changed = any(
-            [str(_REPO_ROOT / path) for path in paths or []] != (config.PLATFORM_PATHS.get(provider) or [])
+            [str(_APP_HOME / path) for path in paths or []] != (config.PLATFORM_PATHS.get(provider) or [])
             for provider, paths in export_paths.items()
         )
         # One path stays a plain string, as people write it by hand.
@@ -3576,6 +3983,10 @@ def settings_save() -> str:
         profiles = [name.strip() for name in form["disney_profiles"].split(",") if name.strip()]
         exports_changed = exports_changed or profiles != list(config.DISNEY_PROFILES)
         cfg["disney_profiles"] = profiles
+    if "netflix_profiles" in form:
+        profiles = [name.strip() for name in form["netflix_profiles"].split(",") if name.strip()]
+        exports_changed = exports_changed or profiles != list(config.NETFLIX_PROFILES)
+        cfg["netflix_profiles"] = profiles
 
     updated_cfg = _resolve_settings_config(cfg)
     refresh_profile, refresh_data = _settings_refresh_flags(current_cfg, updated_cfg)
@@ -3666,6 +4077,7 @@ def run() -> None:
     except RuntimeError as exc:
         # Still start: Settings is where keys are added on a fresh install.
         print(f"Note: {exc} Open Settings in the web UI.", file=sys.stderr)
+    _start_backup_timer()  # gunicorn starts it with the first request instead
     host = os.environ.get("STREAMLINE_HOST", "127.0.0.1")
     port = int(os.environ.get("STREAMLINE_PORT", "5051"))
     print(f"Starting Streamline web UI at http://{host}:{port}")

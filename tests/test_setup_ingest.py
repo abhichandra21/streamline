@@ -391,6 +391,7 @@ def _run_setup_with_stale_mocks(
     scores=None,
     refresh_profile=True,
     rethink_themes=False,
+    llm=None,
 ):
     """Helper: run run_setup with all heavy lifting mocked out; returns the tag-profile mock and console."""
     import config
@@ -418,7 +419,7 @@ def _run_setup_with_stale_mocks(
     fake_event = _make_event()
     mock_index = MagicMock()
     mock_index.entries = []
-    mock_llm = MagicMock()
+    mock_llm = llm or MagicMock()
     mock_llm.provider = "anthropic"
 
     structured_profile = {"version": 1, "clusters": [{"label": "Fresh", "members": ["Loved"]}]}
@@ -445,6 +446,24 @@ def _run_setup_with_stale_mocks(
         setup.run_setup(refresh_profile=refresh_profile, profile_path=profile_path,
                         rethink_themes=rethink_themes)
     return tag_profile, console
+
+
+def test_setup_prints_ai_usage_at_the_end(tmp_path, monkeypatch):
+    """The run's AI calls, tokens and cost are printed once, so the rebuild log shows what it spent."""
+    from unittest.mock import MagicMock
+    from recommender.llm import UsageStats
+
+    llm = MagicMock()
+    llm.usage = UsageStats()
+    llm.usage.record("claude-haiku-4-5-20251001", 1000, 200)
+
+    _, console = _run_setup_with_stale_mocks(tmp_path, monkeypatch, llm=llm)
+
+    printed = [str(c.args[0]) for c in console.print.call_args_list if c.args]
+    usage_lines = [line for line in printed if "AI usage" in line]
+    assert len(usage_lines) == 1
+    assert "1 calls" in usage_lines[0]
+    assert "~$0.0020" in usage_lines[0]
 
 
 def test_stale_flag_not_cleared_for_custom_profile_path(tmp_path, monkeypatch):
@@ -949,6 +968,30 @@ def test_check_exports_reads_the_exports_but_saves_nothing(monkeypatch, tmp_path
     setup.run_check_exports()
 
     assert not db_path.exists()
+
+
+def test_check_exports_gives_no_dates_for_max(monkeypatch, tmp_path):
+    """Max has no watch dates; its import time read as tomorrow in a UTC container."""
+    from unittest.mock import patch
+    import config
+    import recommender.setup as setup
+
+    monkeypatch.setattr(config, "PLATFORM_PATHS", {"hbo": ["/fake/Max"], "netflix": ["/fake/export.zip"]})
+    monkeypatch.setattr(config, "MANUAL_TV_PATH", None)
+    monkeypatch.setattr(config, "MANUAL_MOVIES_PATH", None)
+    monkeypatch.setattr(config, "EVENT_DB_PATH", str(tmp_path / "streamline.db"))
+    max_event = _make_event(title="The Pitt", timestamp=datetime(2026, 10, 18, 1, 0, 0))
+    netflix_event = _make_event(title="Dark", timestamp=datetime(2026, 1, 1, 20, 0, 0))
+    monkeypatch.setattr(setup, "_PLATFORM_PARSERS", [
+        ("hbo", lambda _path: [max_event]), ("netflix", lambda _path: [netflix_event])])
+
+    with patch.object(setup, "console") as console:
+        setup.run_check_exports()
+
+    printed = " ".join(str(c) for c in console.print.call_args_list)
+    assert "no watch dates" in printed
+    assert "2026-10-18" not in printed
+    assert "2026-01-01 to 2026-01-01" in printed
 
 
 def test_check_exports_fails_on_an_unreadable_export(monkeypatch, tmp_path):

@@ -4,7 +4,12 @@ Tests exercise _resolve_platform_paths directly (imported from config).
 The function is pure given a _paths dict, so we patch config._paths in-place.
 """
 
+import os
+import subprocess
+import sys
+
 import config
+import pytest
 from pathlib import Path
 
 
@@ -171,3 +176,99 @@ def test_a_folder_where_config_local_yaml_should_be_is_ignored(tmp_path):
     folder = tmp_path / "config.local.yaml"
     folder.mkdir()
     assert config._load_yaml(folder) == {}
+
+
+# ---------------------------------------------------------------------------
+# STREAMLINE_HOME: one folder for all app data
+# ---------------------------------------------------------------------------
+
+class TestStreamlineHome:
+
+    def test_resolve_creates_a_missing_folder(self, tmp_path):
+        home = config._resolve_app_home(str(tmp_path / "app" / "home"))
+        assert home.is_dir()
+        assert home == (tmp_path / "app" / "home").resolve()
+
+    def test_a_file_instead_of_a_folder_stops_with_a_clear_message(self, tmp_path):
+        path = tmp_path / "home"
+        path.write_text("not a folder")
+        with pytest.raises(SystemExit, match="STREAMLINE_HOME"):
+            config._resolve_app_home(str(path))
+
+    def test_an_unusable_folder_stops_with_a_clear_message(self, tmp_path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("x")
+        with pytest.raises(SystemExit, match="STREAMLINE_HOME"):
+            config._resolve_app_home(str(blocker / "home"))
+
+    def test_without_streamline_home_the_checkout_layout_is_kept(self):
+        assert config.APP_HOME == config._ROOT
+        assert str(config.EVENT_DB_PATH) == str(config._ROOT / "data" / "streamline.db")
+        assert str(config.APP_LOG_PATH) == str(config._ROOT / "logs" / "app.log")
+        assert config.LOCAL_CONFIG_PATH == config._ROOT / "config.local.yaml"
+
+    def test_an_old_database_left_in_the_checkout_stops_the_app(self, tmp_path):
+        home, root = tmp_path / "home", tmp_path / "checkout"
+        (root / "data").mkdir(parents=True)
+        (root / "data" / "streamline.db").write_text("old library")
+        with pytest.raises(SystemExit) as exc:
+            config._check_old_layout(home, root)
+        message = str(exc.value)
+        assert str(root / "data" / "streamline.db") in message
+        assert str(home) in message
+
+    def test_a_home_with_its_own_database_needs_no_move(self, tmp_path):
+        home, root = tmp_path / "home", tmp_path / "checkout"
+        (home / "data").mkdir(parents=True)
+        (home / "data" / "streamline.db").write_text("new library")
+        (root / "data").mkdir(parents=True)
+        (root / "data" / "streamline.db").write_text("old library")
+        config._check_old_layout(home, root)  # no error
+
+    def test_a_fresh_install_with_no_database_anywhere_starts_clean(self, tmp_path):
+        config._check_old_layout(tmp_path / "home", tmp_path / "checkout")  # no error
+
+    def test_settings_and_keys_load_from_the_selected_folder(self, tmp_path):
+        home = (tmp_path / "home").resolve()
+        (home / "data").mkdir(parents=True)
+        (home / "data" / "streamline.db").write_text("")
+        (home / "config.local.yaml").write_text("default_top_n: 7\n")
+        (home / "data" / "keys.env").write_text("TMDB_API_KEY=test-key\n")
+        result = subprocess.run(
+            [sys.executable, "-c", "import config; print(config.DEFAULT_TOP_N); print(config.TMDB_API_KEY)"],
+            cwd=Path(config.__file__).parent,
+            env={**os.environ, "STREAMLINE_HOME": str(home)},
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["7", "test-key"]
+
+    def test_a_selected_folder_holds_all_app_data_and_config_yaml_stays_with_the_app(self, tmp_path):
+        home = (tmp_path / "home").resolve()
+        repo = Path(config.__file__).parent
+        # The home holds the library, so the old-layout guard stays quiet no
+        # matter whether the checkout it runs from has a database.
+        (home / "data").mkdir(parents=True)
+        (home / "data" / "streamline.db").write_text("")
+        script = (
+            "import config\n"
+            "print(config.EVENT_DB_PATH)\n"
+            "print(config.CACHE_DIR)\n"
+            "print(config.APP_LOG_PATH)\n"
+            "print(config.KEYS_PATH)\n"
+            "print(config.LOCAL_CONFIG_PATH)\n"
+            "print(config._CONFIG_PATH)\n"
+        )
+        result = subprocess.run([sys.executable, "-c", script], cwd=repo,
+                                env={**os.environ, "STREAMLINE_HOME": str(home)},
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.strip().splitlines()
+        assert lines[0] == str(home / "data" / "streamline.db")
+        assert lines[1] == str(home / "recommender" / "cache" / "tmdb")
+        assert lines[2] == str(home / "logs" / "app.log")
+        assert lines[3] == str(home / "data" / "keys.env")
+        assert lines[4] == str(home / "config.local.yaml")
+        # The shipped defaults stay with the application, not the data folder.
+        assert lines[5] == str(repo / "config.yaml")
+        assert home.is_dir()

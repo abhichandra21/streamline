@@ -5,6 +5,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+import config
 from .base import WatchEvent, classify_title, detect_language_hint, is_bonus_content, parse_duration
 
 log = logging.getLogger("recommender.ingestion.netflix")
@@ -17,9 +18,13 @@ _TARGET_CSV = "ViewingActivity.csv"
 def _parse_csv(filepath: str) -> list[WatchEvent]:
     """Parse Netflix ViewingActivity.csv into WatchEvents."""
     events = []
+    # Empty list keeps every profile, as with Disney+.
+    allowed = {p.strip() for p in config.NETFLIX_PROFILES if p and p.strip()}
     with open(filepath, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            if allowed and row["Profile Name"].strip() not in allowed:
+                continue
             if row["Supplemental Video Type"].strip():
                 continue
             if is_bonus_content(row["Title"]):

@@ -23,6 +23,18 @@ models:
     thinking: true
     thinking_token_scale: 1          # Ollama counts reasoning inside the same generation budget
     thinking_token_floor: 0          # Do not inflate small local calls to 8000 tokens
+  # tollfree: a local service on the same host that answers through the owner's
+  # Claude and ChatGPT subscriptions. Key in TOLLFREE_API_KEY. Switching between
+  # it and a paid provider is only ever this file's `provider:` (or Settings):
+  # when tollfree fails, calls fail; Streamline never falls back to a paid API.
+  tollfree:
+    fast: claude/haiku-5-5           # keep both roles on claude/: only Claude enforces
+    reason: claude/sonnet-5-5        # max_tokens, so only it reports truncation
+    base_url: http://127.0.0.1:8096/v1
+    timeout_scale: 3                 # one call per provider at a time; up to 60 s of queue
+                                     # wait counts against each llm.timeout_*
+    # Leave `thinking` unset: it would multiply max_tokens (floor 8000) and
+    # tollfree would pass that on to Claude as the real limit.
 llm:
   timeout_fast: 30
   timeout_reason: 60
@@ -34,6 +46,7 @@ llm:
   tokens_suggestions: 1000
   tokens_profile_batch: 13000
   tokens_profile_merge: 26000
+  tokens_profile_clusters: 8000   # cluster list before the merge; thinking counts toward it on 5.5 models
   tokens_abandoned: 500
   profile_batch_size: 200
   rate_limit_wait: 65
@@ -59,6 +72,11 @@ manual:
   timestamp: now
   tv_duration_minutes: 45
   movie_duration_minutes: 120
+# Backups (Settings > Backups, ./recommend backup). One a day while the web app runs.
+backup:
+  keep: 7               # newest backups kept in each place
+  folder: null          # a second folder, e.g. a mounted NAS share
+  rclone_remote: null   # e.g. gdrive:Streamline, after `rclone config`
 watch_region: US
 streaming_platforms: []
 manual_tv_path: data/manual/tv.csv
@@ -67,3 +85,5 @@ overrides_path: data/overrides.json
 # Disney+ exports include every family profile. List the profiles to keep
 # (empty list keeps all). Profile names must match the export exactly.
 disney_profiles: []
+# Netflix exports include every profile on the account. Same rules as above.
+netflix_profiles: []

@@ -15,9 +15,13 @@ MIN_WATCH_SECONDS = 20 * 60  # 20 minutes — filters abandoned/skimmed content
 # Matches the season/series suffix at the end of a Prime title.
 # Covers: " - Season 2", ", Season 1", " Season Two", " The Final Season", etc.
 _SEASON_RE = re.compile(
-    r'(?:\s*[,-]?\s+(?:Season|Series)\s+(?:\d+|\w+)|\s+The\s+Final\s+Season)\s*$',
+    r'(?:(?:\s*[,-]\s*|\s+)(?:Season|Series)\s+(?:\d+|\w+)|\s+The\s+Final\s+Season)\s*$',
     re.IGNORECASE,
 )
+
+# Picture-quality tag newer exports append to some titles, e.g.
+# "Pilot-Mozart In The Jungle Season 1 (4K UHD)" or "The Report [Ultra HD]".
+_QUALITY_RE = re.compile(r'\s*[(\[](?:4K UHD|UHD|Ultra HD|HD|SD)[)\]]\s*$', re.IGNORECASE)
 
 _KEEP_MATERIAL = {'Feature', 'Full'}
 
@@ -32,6 +36,7 @@ def _classify(title: str) -> tuple[str, str]:
     hyphens themselves (e.g. "Mid-way to Mid-town"), so we always use the last
     '-' as the separator.
     """
+    title = _QUALITY_RE.sub('', title)
     base = _SEASON_RE.sub('', title)
     if base == title:
         return 'movie', title

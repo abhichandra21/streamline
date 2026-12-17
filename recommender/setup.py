@@ -918,6 +918,14 @@ def _audit_cache_mismatches(
         log.debug("%d entries with no TMDB cache at all", len(missing))
 
 
+def _date_range(platform: str, events: list) -> str:
+    # An undated export's events carry the import time, which is not a watch date.
+    if platform in event_store.UNDATED_PROVIDERS:
+        return "no watch dates in this export"
+    dates = [e.timestamp for e in events]
+    return f"{min(dates):%Y-%m-%d} to {max(dates):%Y-%m-%d}"
+
+
 def _load_platform_events_by_provider(
     fail_on_error: bool = True,
     emit_console: bool = True,
@@ -972,18 +980,16 @@ def _load_platform_events_by_provider(
             if not deduped_events and not multi_file:
                 console.print(f"  {platform}: [green]ok[/green] 0 events (no qualifying watch activity)")
             elif not multi_file:
-                dates = [e.timestamp for e in deduped_events]
                 console.print(f"  {platform}: [green]ok[/green] {len(deduped_events)} events "
-                              f"({min(dates):%Y-%m-%d} to {max(dates):%Y-%m-%d})")
+                              f"({_date_range(platform, deduped_events)})")
             else:
                 # Multi-file: show per-file breakdown
                 console.print(f"  {platform}: {len(paths)} files")
                 for path, file_events in per_file_events:
                     fname = Path(path).name
                     if file_events:
-                        dates = [e.timestamp for e in file_events]
                         console.print(f"    {fname}: {len(file_events):,} events "
-                                      f"({min(dates):%Y-%m-%d} to {max(dates):%Y-%m-%d})")
+                                      f"({_date_range(platform, file_events)})")
                     else:
                         console.print(f"    {fname}: 0 events")
                 if dup_count:
@@ -1591,6 +1597,7 @@ def run_setup(refresh_profile: bool = False, refresh_data: bool = False, provide
     _print_override_problems(rejected_overrides, duplicate_override_keys)
     if rematch_result:
         _print_rematch_summary(rematch_result)
+    console.print(f"\nAI usage: {llm.usage.summary()}")
     console.print("\n[green]Setup complete![/green]")
 
 
@@ -1608,7 +1615,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="Only re-download IMDb ratings and rebuild Find's language lists, then exit")
     parser.add_argument("--debug", action="store_true",
                         help="Enable debug logging")
-    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local"],
+    parser.add_argument("--provider", choices=["anthropic", "gemini", "openai", "local", "tollfree"],
                         help="LLM provider (default: from config/env)")
     parser.add_argument("--profile-path", type=str, default=None,
                         help="Write taste profile to this path instead of the default")

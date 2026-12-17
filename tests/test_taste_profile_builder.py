@@ -33,6 +33,16 @@ def test_build_returns_profile_text():
     assert "British" in result
 
 
+def test_small_library_prompt_asks_for_cluster_sections_only():
+    """A one-batch profile once came back with "Count check" sections that Home showed as tastes."""
+    events = [make_event("Vera")]
+    client = make_mock_llm("Your profile.")
+    build(events, {"Vera": 1.0}, {"Vera": "Northern crime."}, client)
+    prompt = client.generate.call_args[0][0]
+    assert "one section (## heading) per cluster" in prompt
+    assert "no cluster overview, summary or count check" in prompt
+
+
 def test_build_includes_top_titles_in_prompt():
     events = [make_event("Show A"), make_event("Show B")]
     scores = {"Show A": 0.9, "Show B": 0.5}
@@ -307,3 +317,69 @@ def test_skip_patterns_returns_the_skip_section_as_plain_text():
     text = "## Spy thrillers\n\nTradecraft.\n\n## What you tend to skip\n\nMostly **horror**,\nlike *It*.\n"
     assert skip_patterns(text) == "Mostly horror, like It."
     assert skip_patterns("## Spy thrillers\n\nTradecraft.\n") == ""
+
+
+def _batched(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "PROFILE_BATCH_SIZE", 1)
+    monkeypatch.setattr("recommender.taste_profile_builder._load_cached_batches", lambda fp, total: [None] * total)
+    saved = []
+    monkeypatch.setattr("recommender.taste_profile_builder._save_batch", lambda i, *a: saved.append(i))
+    monkeypatch.setattr("recommender.taste_profile_builder._clear_batch_cache", lambda: None)
+    monkeypatch.setattr("recommender.taste_profile_builder.time.sleep", lambda s: None)
+    return saved
+
+
+def test_build_stops_on_a_batch_error_marked_final(monkeypatch):
+    """A usage cutoff mid-build used to drop the batch and merge a profile without it."""
+    import pytest
+    from recommender.llm import LLMNoRetryError
+
+    saved = _batched(monkeypatch)
+    client = make_mock_llm_sequence(["batch one", LLMNoRetryError("type=usage_reserve"), "merged"])
+    client.was_truncated = False
+
+    with pytest.raises(RuntimeError, match=r"batch 2/2 failed: type=usage_reserve.*resume"):
+        build([], {"A": 1.0, "B": 0.5}, {"A": "a", "B": "b"}, client)
+
+    assert client.generate.call_count == 2  # no retry, no merge
+    assert saved == [0]
+
+
+def test_build_stops_when_a_batch_keeps_failing(monkeypatch):
+    import pytest
+
+    _batched(monkeypatch)
+    client = make_mock_llm_sequence(["batch one"] + [Exception("bad reply")] * 3 + ["merged"])
+    client.was_truncated = False
+
+    with pytest.raises(RuntimeError, match="batch 2/2 failed: bad reply"):
+        build([], {"A": 1.0, "B": 0.5}, {"A": "a", "B": "b"}, client)
+
+    assert client.generate.call_count == 4  # three tries, then stop before the merge
+
+
+def test_build_tries_a_busy_tollfree_batch_three_times_in_all(monkeypatch):
+    """The client's three busy tries used to be run three times over by the builder: 9 requests."""
+    import pytest
+    from recommender.llm import OpenAIClient
+    from tests.test_llm import _tollfree_error, _tollfree_sdk
+
+    _batched(monkeypatch)
+    requests, _, _ = _tollfree_sdk(monkeypatch, lambda request: _tollfree_error(
+        503, "busy", "provider claude is busy: no free slot within 60 s", {"retry-after": "60"}))
+    client = OpenAIClient(api_key="test-key", models={"reason": "claude/sonnet-5-5"},
+                          base_url="http://127.0.0.1:8096/v1", tollfree=True)
+
+    with pytest.raises(RuntimeError, match="batch 1/2 failed: tollfree still busy after 3 tries"):
+        build([], {"A": 1.0, "B": 0.5}, {"A": "a", "B": "b"}, client)
+
+    assert len(requests) == 3
+
+
+def test_cluster_list_output_limit_comes_from_config(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "TOKENS_PROFILE_CLUSTERS", 1234)
+    client = make_mock_llm_sequence(["1. Hindi (~90 titles)", "## 1. Hindi\ntext"])
+    _merge_profiles(["batch one", "batch two"], client)
+    assert client.generate.call_args_list[0][1]["max_tokens"] == 1234

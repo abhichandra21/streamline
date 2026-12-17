@@ -60,13 +60,13 @@ def test_parse_intent_handles_markdown_wrapped_json():
     assert intent.genres == ["crime", "drama"]
 
 
-def test_parse_intent_abandoned_special():
-    abandoned_intent = {**BRITISH_CRIME_INTENT, "special_intent": "abandoned",
+def test_parse_intent_title_verdict_special():
+    abandoned_intent = {**BRITISH_CRIME_INTENT, "special_intent": "title_verdict",
                         "genres": [], "origin_countries": [],
                         "similar_to": ["Tandav"], "content_type": "tv", "top_n": 1}
     client = make_mock_llm(json.dumps(abandoned_intent))
     intent = parse_intent("I started Tandav and stopped", client)
-    assert intent.special_intent == "abandoned"
+    assert intent.special_intent == "title_verdict"
     assert "Tandav" in intent.similar_to
 
 
@@ -209,7 +209,7 @@ def test_ask_trim_reserves_llm_suggestions(monkeypatch):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = set(meta_dict.keys())
+        captured["titles"] = {m.title for m in meta_dict.values()}
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -242,6 +242,58 @@ def test_ask_trim_reserves_llm_suggestions(monkeypatch):
     qe.ask("q", ctx, intent_override=intent)
     assert len(captured["titles"]) == 5
     assert "Niche Pick" in captured["titles"]   # reserved despite low popularity
+
+
+def test_a_suggestion_matching_a_show_and_a_movie_keeps_the_better_known_one(monkeypatch):
+    """"Happy Valley" also matches a small documentary; only the crime series should be offered."""
+    import recommender.query_engine as qe
+
+    series = make_meta("Happy Valley", tmdb_id=61244, content_type="tv")
+    series.vote_count = 374
+    documentary = make_meta("Happy Valley", tmdb_id=250745, content_type="movie",
+                            genres=["Documentary"])
+    documentary.vote_count = 34
+
+    captured = {}
+
+    def fake_rank(query, profile, candidates, *a, **k):
+        captured["pool"] = [(c.content_type, c.tmdb_id) for c in candidates]
+        return []
+    monkeypatch.setattr(qe, "enrich_batch", lambda *a, **k: {})
+    monkeypatch.setattr(qe, "rank_candidates", fake_rank)
+
+    class FakeIndex:
+        def is_watched(self, c):
+            return False
+
+    class FakeTmdb:
+        def search_by_filters(self, **k):
+            return []
+        def get_metadata(self, title, ct):
+            return series if ct == "tv" else documentary
+
+    class FakeLLM:
+        provider = "fake"
+        def generate(self, *a, **k):
+            return '["Happy Valley"]'
+
+    ctx = qe.RecommendContext(
+        taste_profile="P", watch_index=FakeIndex(), tmdb_client=FakeTmdb(),
+        llm=FakeLLM(), cache_dir="", events=[],
+    )
+    intent = qe.QueryIntent(
+        genres=["crime"], origin_countries=[], languages=[], mood_descriptors=[],
+        similar_to=[], max_runtime_minutes=None, year_from=None, year_to=None,
+        unwatched_only=True, special_intent=None, content_type="both",
+        top_n=5, platforms=[],
+    )
+    qe.ask("british crime", ctx, intent_override=intent)
+    assert captured["pool"] == [("tv", 61244)]
+
+    # "Fargo": the film and the series are both well known, so both stay.
+    documentary.vote_count = 200
+    qe.ask("british crime", ctx, intent_override=intent)
+    assert sorted(captured["pool"]) == [("movie", 250745), ("tv", 61244)]
 
 
 def test_rank_candidates_returns_recommendations():
@@ -809,7 +861,7 @@ def _run_ask_capturing_enriched(monkeypatch, candidates, intent):
     captured = {}
 
     def fake_enrich(meta_dict, cache_dir, client):
-        captured["titles"] = list(meta_dict.keys())
+        captured["titles"] = [m.title for m in meta_dict.values()]
         return {}
     monkeypatch.setattr(qe, "enrich_batch", fake_enrich)
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
@@ -1103,7 +1155,7 @@ def test_ask_min_rating_uses_imdb_rating_when_known(monkeypatch, tmp_path):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1150,7 +1202,7 @@ def test_ask_rating_floor_runs_before_runtime_fallback(monkeypatch):
 
     captured = {}
     monkeypatch.setattr(qe, "enrich_batch",
-                        lambda meta_dict, *a: captured.setdefault("titles", set(meta_dict)) and {})
+                        lambda meta_dict, *a: captured.setdefault("titles", {m.title for m in meta_dict.values()}) and {})
     monkeypatch.setattr(qe, "rank_candidates", lambda *a, **k: [])
 
     class FakeIndex:
@@ -1185,6 +1237,8 @@ def _rated_lookup_ctx(qe, meta, tmp_path, monkeypatch, events=()):
     meta.imdb_id = "tt0000009"
 
     class FakeIndex:
+        entries = []
+
         def is_watched(self, c):
             return False
 
@@ -1229,26 +1283,150 @@ def test_why_not_early_exit_reports_imdb_rating(monkeypatch, tmp_path):
     assert (rec.vote_average, rec.rating_source) == (5.0, "imdb")
 
 
-def test_abandoned_result_reports_imdb_rating(monkeypatch, tmp_path):
-    from datetime import datetime, timedelta
+def _verdict_intent(target="Mirzapur", content_type="tv"):
     import recommender.query_engine as qe
-    from recommender.ingestion.base import WatchEvent
-    monkeypatch.setattr(qe, "enrich", lambda *a, **k: "desc")
-    meta = make_meta("Mirzapur", tmdb_id=9, content_type="tv", vote_avg=7.9)
-    event = WatchEvent(platform="prime", title="Mirzapur: S1E1", content_type="tv",
-                       series_name="Mirzapur", watched_duration=timedelta(hours=1),
-                       total_duration=None, timestamp=datetime(2026, 1, 1), profile="me")
-    ctx = _rated_lookup_ctx(qe, meta, tmp_path, monkeypatch, events=[event])
-    intent = qe.QueryIntent(
+    return qe.QueryIntent(
         genres=[], origin_countries=[], languages=[], mood_descriptors=[],
-        similar_to=["Mirzapur"], max_runtime_minutes=None, year_from=None, year_to=None,
-        unwatched_only=True, special_intent="abandoned", content_type="tv",
+        similar_to=[target], max_runtime_minutes=None, year_from=None, year_to=None,
+        unwatched_only=True, special_intent="title_verdict", content_type=content_type,
         top_n=1, platforms=[],
     )
 
-    [rec] = qe._handle_abandoned("q", intent, ctx)
+
+def _verdict_event(platform, seconds=3600, title="Mirzapur: S1E1", series_name="Mirzapur"):
+    from datetime import datetime, timedelta
+    from recommender.ingestion.base import WatchEvent
+    return WatchEvent(platform=platform, title=title, content_type="tv",
+                      series_name=series_name, watched_duration=timedelta(seconds=seconds),
+                      total_duration=None, timestamp=datetime(2026, 1, 1), profile="me")
+
+
+def _verdict_ctx(qe, tmp_path, monkeypatch, events=(), reply="Yes, keep going."):
+    monkeypatch.setattr(qe, "enrich", lambda *a, **k: "desc")
+    meta = make_meta("Mirzapur", tmdb_id=9, content_type="tv", vote_avg=7.9)
+    ctx = _rated_lookup_ctx(qe, meta, tmp_path, monkeypatch, events=events)
+    prompts = []
+
+    def generate(prompt, **k):
+        prompts.append(prompt)
+        return reply
+    ctx.llm.generate = generate
+    return ctx, prompts
+
+
+def test_title_verdict_reports_imdb_rating(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    ctx, _ = _verdict_ctx(qe, tmp_path, monkeypatch, events=[_verdict_event("prime")])
+
+    [rec] = qe._handle_title_verdict("q", _verdict_intent(), ctx)
 
     assert (rec.vote_average, rec.rating_source) == (5.0, "imdb")
+
+
+def test_title_verdict_never_reports_made_up_watch_time(monkeypatch, tmp_path):
+    """A manual-list entry's 45 minutes is a placeholder, not viewing (#149)."""
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch,
+                                events=[_verdict_event("manual", seconds=2700)])
+
+    qe._handle_title_verdict("Should I finish Mirzapur", _verdict_intent(), ctx)
+
+    assert "hours" not in prompts[0]
+    assert "marked it as watched" in prompts[0]
+
+
+def test_title_verdict_reports_real_watch_time(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch,
+                                events=[_verdict_event("netflix", seconds=5400),
+                                        _verdict_event("manual", seconds=2700)])
+
+    qe._handle_title_verdict("Should I finish Mirzapur", _verdict_intent(), ctx)
+
+    assert "You have watched 1.5 hours" in prompts[0]
+
+
+def test_title_verdict_finds_plays_under_the_export_spelling(monkeypatch, tmp_path):
+    """Prime calls it "Mirzapur:"; the watch index maps that spelling to the TMDB ID."""
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch,
+                                events=[_verdict_event("prime", 7200, series_name="Mirzapur:")])
+    ctx.watch_index.entries = [{"tmdb_id": 9, "title": "Mirzapur:", "content_type": "tv"}]
+
+    qe._handle_title_verdict("Should I finish Mirzapur", _verdict_intent(), ctx)
+
+    assert "You have watched 2.0 hours" in prompts[0]
+
+
+def test_title_verdict_counts_seen_it_as_watched(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    from recommender.user_state import UserStateIndex
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch)
+    ctx.user_state = UserStateIndex()
+    ctx.user_state._archive_tmdb_keys.add(("tv", 9))
+
+    qe._handle_title_verdict("Should I finish Mirzapur", _verdict_intent(), ctx)
+
+    assert "you have finished it" in prompts[0]
+    assert "not watched any" not in prompts[0]
+
+
+def test_title_verdict_seen_it_wins_over_partial_plays(monkeypatch, tmp_path):
+    """Two Prime episodes plus Seen it means finished, not "stopped after two" (#149)."""
+    import recommender.query_engine as qe
+    from recommender.user_state import UserStateIndex
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch, events=[_verdict_event("prime")])
+    ctx.user_state = UserStateIndex()
+    ctx.user_state._archive_tmdb_keys.add(("tv", 9))
+
+    qe._handle_title_verdict("Should I finish Mirzapur", _verdict_intent(), ctx)
+
+    assert "you have finished it" in prompts[0]
+    assert "hours" not in prompts[0]
+
+
+def test_title_verdict_answers_with_no_watch_history(monkeypatch, tmp_path):
+    """'Would I like X' with no plays still gets an answer, not nothing (#149)."""
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch, reply="Probably, yes.")
+
+    [rec] = qe._handle_title_verdict("Would I like Mirzapur", _verdict_intent(), ctx)
+
+    assert "You have not watched any of it." in prompts[0]
+    assert rec.title == "Mirzapur"
+    assert rec.explanation == "Probably, yes."
+
+
+def test_title_verdict_speaks_to_you_and_strips_markdown(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch, reply="**Yes, keep going.** *Mirzapur* ends well.")
+
+    [rec] = qe._handle_title_verdict("q", _verdict_intent(), ctx)
+
+    assert 'as "you"' in prompts[0]
+    assert "Should they" not in prompts[0]
+    assert rec.explanation == "Yes, keep going. Mirzapur ends well."
+
+
+def test_title_verdict_says_so_when_title_not_found(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    ctx, prompts = _verdict_ctx(qe, tmp_path, monkeypatch)
+    ctx.tmdb_client.get_metadata = lambda title, ct: None
+
+    [rec] = qe._handle_title_verdict("q", _verdict_intent("No Such Show", "both"), ctx)
+
+    assert prompts == []
+    assert "couldn't find" in rec.explanation
+
+
+def test_ask_routes_title_verdict_to_one_title_answer(monkeypatch, tmp_path):
+    import recommender.query_engine as qe
+    ctx, _ = _verdict_ctx(qe, tmp_path, monkeypatch)
+
+    [rec] = qe.ask("Would I like Mirzapur", ctx, intent_override=_verdict_intent())
+
+    assert rec.title == "Mirzapur"
+    assert rec.explanation == "Yes, keep going."
 
 
 # ── Refill, request limits, and fresher picks (#118) ────────────────────────
@@ -1351,7 +1529,7 @@ def test_ask_related_titles_respect_requested_type_and_years():
     captured = {}
 
     def fake_enrich(meta_dict, *a, **k):
-        captured.update(meta_dict)
+        captured.update({m.title: m for m in meta_dict.values()})
         return {}
 
     with patch("recommender.query_engine.enrich_batch", side_effect=fake_enrich):
@@ -1475,6 +1653,76 @@ def test_off_platform_fallback_survives_when_no_on_platform_pick_fits():
         results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
 
     assert [r.title for r in results] == ["Spy Film"]
+    # The fallback pick says it is not on what was asked for.
+    assert results[0].not_on_platforms == ["Netflix"]
+
+
+def test_on_platform_picks_are_not_marked_off_platform():
+    on = make_meta("On Netflix", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.return_value = ["Netflix"]
+    llm = make_mock_llm_sequence(["[]", _ranked("On Netflix")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=["Netflix"]))
+
+    assert [r.title for r in results] == ["On Netflix"]
+    assert results[0].not_on_platforms == []
+
+
+def test_off_platform_notice_is_dropped_when_a_refill_finds_an_on_platform_pick():
+    off = make_meta("Off A", tmdb_id=1, content_type="movie")
+    on = make_meta("On B", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    # Round 1 sees only the off-platform title; the refill reaches the Netflix one.
+    tmdb.search_by_filters.side_effect = [[off], [off, on], [off, on]]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: ["Netflix"] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("Off A"), "[]", _ranked("On B"), "[]"])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=2, platforms=["Netflix"]))
+
+    assert sorted(r.title for r in results) == ["Off A", "On B"]
+    # One pick is on Netflix, so "nothing on Netflix fit" would be false.
+    assert all(r.not_on_platforms == [] for r in results)
+
+
+@pytest.mark.parametrize("requested, tmdb_name", [
+    ("Max", "HBO Max"),
+    ("HBO Max", "Max"),
+    ("hbo", "Max Amazon Channel"),
+    ("hbo", "HBO Max Amazon Channel"),
+    ("Apple TV Plus", "Apple TV"),
+    ("Paramount Plus", "Paramount Plus Premium"),
+    ("Peacock", "Peacock Premium Plus"),
+])
+def test_requested_platform_matches_tmdb_provider_names_by_brand(requested, tmdb_name):
+    off = make_meta("Off Service", tmdb_id=1, content_type="movie")
+    on = make_meta("On Service", tmdb_id=9, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = [off, on]
+    tmdb.get_metadata.return_value = None
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: [tmdb_name] if tmdb_id == 9 else ["Hulu"])
+    llm = make_mock_llm_sequence(["[]", _ranked("On Service")])
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("q", ctx, intent_override=_request_intent(top_n=1, platforms=[requested]))
+
+    rank_prompt = llm.generate.call_args_list[1].args[0]
+    assert "On Service" in rank_prompt and "Off Service" not in rank_prompt
+    assert [r.title for r in results] == ["On Service"]
+    assert results[0].not_on_platforms == []
 
 
 def test_refill_prompt_names_suggestions_that_were_filtered_out():
@@ -1725,3 +1973,108 @@ def test_ask_end_year_only_lets_titles_before_min_year_in(monkeypatch):
 
     assert tmdb.search_by_filters.call_args.kwargs["year_from"] is None
     assert [r.title for r in results] == ["Nineties Film"]
+
+
+# ── Same-name titles keep their own identity ──────────────────────────────────
+
+def _fargo_pair():
+    show = make_meta("Fargo", tmdb_id=60622, content_type="tv", vote_avg=8.9)
+    film = make_meta("Fargo", tmdb_id=275, content_type="movie", vote_avg=8.1)
+    return show, film
+
+
+def test_ranker_picks_the_numbered_candidate_when_titles_repeat():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps(
+        [{"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9}]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 1)
+
+    assert [(r.content_type, r.tmdb_id, r.vote_average) for r in results] == [("movie", 275, 8.1)]
+    assert "id: integer" in llm.generate.call_args.args[0]
+
+
+def test_ranker_returns_both_same_name_titles_once_each():
+    show, film = _fargo_pair()
+    llm = make_mock_llm(json.dumps([
+        {"id": 1, "title": "Fargo", "explanation": "the show", "score": 0.95},
+        {"id": 2, "title": "Fargo", "explanation": "the film", "score": 0.9},
+        {"id": 2, "title": "Fargo", "explanation": "the film again", "score": 0.9},
+    ]))
+
+    results = rank_candidates("q", "P", [show, film], {}, llm, 3)
+
+    assert [(r.content_type, r.tmdb_id, r.explanation) for r in results] == [
+        ("tv", 60622, "the show"), ("movie", 275, "the film")]
+
+
+def test_ranker_without_ids_still_matches_unique_titles_by_name():
+    a = make_meta("Alpha", tmdb_id=5, content_type="movie")
+    llm = make_mock_llm(_ranked("Alpha"))
+
+    results = rank_candidates("q", "P", [a], {}, llm, 1)
+
+    assert [(r.title, r.tmdb_id) for r in results] == [("Alpha", 5)]
+
+
+def test_both_same_name_candidates_are_enriched():
+    show, film = _fargo_pair()
+    tmdb = MagicMock()
+    tmdb.search_by_filters.side_effect = lambda content_type, **kw: [show] if content_type == "tv" else [film]
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]", "[]"])
+    seen = {}
+
+    def _enrich(meta_dict, *a, **kw):
+        seen["metas"] = sorted((m.content_type, m.tmdb_id) for m in meta_dict.values())
+        return {}
+
+    with patch("recommender.query_engine.enrich_batch", side_effect=_enrich):
+        ask("q", _request_ctx(tmdb, llm), intent_override=_request_intent(content_type="both"))
+
+    assert seen["metas"] == [("movie", 275), ("tv", 60622)]
+
+
+# ── The min_year default reaches the prompts ──────────────────────────────────
+
+def test_intent_prompt_explains_when_to_lift_the_year_floor(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 2000)
+    client = make_mock_llm("{}")
+    parse_intent("best Hitchcock films", client)
+    prompt = client.generate.call_args.args[0]
+    assert "only titles from 2000 on are searched" in prompt
+    assert "Do not set it just because a similar_to title is old" in prompt
+
+
+def test_intent_prompt_has_no_year_floor_note_without_min_year(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 0)
+    client = make_mock_llm("{}")
+    parse_intent("best Hitchcock films", client)
+    assert "are searched" not in client.generate.call_args.args[0]
+
+
+def test_suggestion_prompt_names_the_year_range():
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm, year_from=2000)
+    assert "Only titles released in 2000 or later count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("70s thrillers", "P", llm, year_from=1970, year_to=1979)
+    assert "Only titles released from 1970 to 1979 count" in llm.generate.call_args.args[0]
+
+    llm = make_mock_llm("[]")
+    _generate_suggestions("spy movies", "P", llm)
+    assert "Only titles released" not in llm.generate.call_args.args[0]
+
+
+def test_ask_passes_the_min_year_floor_to_suggestions(monkeypatch):
+    monkeypatch.setattr("config.MIN_YEAR", 2000)
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = None
+    llm = make_mock_llm_sequence(["[]", "[]", "[]", "[]", "[]"])
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        ask("spy movies", _request_ctx(tmdb, llm), intent_override=_request_intent())
+
+    assert "Only titles released in 2000 or later count" in llm.generate.call_args_list[0].args[0]

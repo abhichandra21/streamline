@@ -54,7 +54,20 @@
                   {% endif %}
                 </div>
                 <div class="candidate-actions">
-                  {% if c.conflict and c.conflict.source == 'watchlist' %}
+                  {% if target == 'watchlist' %}
+                    {% if not (c.conflict and c.conflict.source == 'watchlist') %}
+                    <form hx-post="/watchlist/confirm" hx-target="#archive-modal" hx-swap="innerHTML" style="margin:0;">
+                      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="tmdb_id" value="{{ c.tmdb_id }}">
+                      <input type="hidden" name="content_type" value="{{ c.content_type }}">
+                      <input type="hidden" name="title" value="{{ c.title }}">
+                      <input type="hidden" name="resolution" value="add">
+                      <button type="submit" class="{{ 'btn-primary' if loop.first else 'btn-ghost' }}" style="padding:0.35rem 0.75rem; font-size:0.7rem;">
+                        {% if c.conflict %}Add anyway{% else %}Add{% endif %}
+                      </button>
+                    </form>
+                    {% endif %}
+                  {% elif c.conflict and c.conflict.source == 'watchlist' %}
                     <form hx-post="/archive/confirm" hx-target="#archive-modal" hx-swap="innerHTML" style="margin:0;">
                       <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                       <input type="hidden" name="tmdb_id" value="{{ c.tmdb_id }}">
@@ -90,7 +103,7 @@
 
     <div class="modal-footer">
       {% if not api_key_missing and not both_failed %}
-        <form hx-post="/archive/resolve" hx-target="#archive-modal" hx-swap="innerHTML" class="retry-form">
+        <form hx-post="/{{ target or 'archive' }}/resolve" hx-target="#archive-modal" hx-swap="innerHTML" class="retry-form">
           <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
           <input type="text" name="title" value="{{ title }}" class="input-field" style="padding:0.4rem 0.6rem; font-size:0.75rem;">
           <select name="content_type" class="input-field mono" style="padding:0.4rem 0.6rem; font-size:0.65rem;">
@@ -101,7 +114,7 @@
         </form>
       {% endif %}
 
-      <form hx-post="/archive/confirm" hx-target="#archive-modal" hx-swap="innerHTML" class="unmatched-form">
+      <form hx-post="/{{ target or 'archive' }}/confirm" hx-target="#archive-modal" hx-swap="innerHTML" class="unmatched-form">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="title" value="{{ title }}">
         <input type="hidden" name="content_type" value="{{ content_type }}">

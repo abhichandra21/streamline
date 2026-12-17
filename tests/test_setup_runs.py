@@ -65,6 +65,17 @@ def test_start_runs_setup_with_the_actions_flags_and_a_log(tmp_path):
     assert popen.call_args.kwargs["env"]["LOG_LEVEL"] == "INFO"
 
 
+def test_start_passes_streamline_home_to_the_setup_process(tmp_path, monkeypatch):
+    """The setup subprocess reads the same app folder the web app does."""
+    monkeypatch.setenv("STREAMLINE_HOME", str(tmp_path / "home"))
+    with patch("recommender.setup_runs.subprocess.Popen") as popen, \
+            patch("recommender.setup_runs.threading.Thread"):
+        popen.return_value.poll.return_value = 1  # exited at once: no waiting
+        assert setup_runs.start("build")
+
+    assert popen.call_args.kwargs["env"]["STREAMLINE_HOME"] == str(tmp_path / "home")
+
+
 def test_log_tail_reads_the_runs_log(tmp_path):
     log = tmp_path / "run.log"
     log.write_text("".join(f"line {n}\n" for n in range(20)))

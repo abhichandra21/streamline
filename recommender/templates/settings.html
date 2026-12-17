@@ -5,6 +5,8 @@
 
 {% set settings_sections = ([('get-started', 'Get started')] if not is_set_up else []) + [
   ('keys', 'Keys'),
+  ('arr', 'Radarr and Sonarr'),
+  ('backups', 'Backups'),
   ('llm-provider', 'LLM provider'),
   ('recommendations', 'Recommendations'),
   ('streaming', 'Streaming'),
@@ -163,7 +165,7 @@
           </div>
           <div class="run-item">
             <div class="run-item-text">
-              <span class="run-item-name">Build my library <span class="run-tag run-tag-paid mono">Paid</span></span>
+              <span class="run-item-name">Build my library <span class="run-tag run-tag-paid mono">Uses AI</span></span>
               <span class="run-item-desc">Looks up every title and makes an AI call for each one, then writes your taste profile. This costs money and can take a while for a big history.</span>
               {% if not keys_ready %}<span class="run-blocked">Add the {{ 'TMDB key' if not checklist.tmdb_key }}{{ ' and the ' if not checklist.tmdb_key and not checklist.llm_key }}{{ 'AI key' if not checklist.llm_key }} first.</span>{% endif %}
             </div>
@@ -196,8 +198,10 @@
         ('Data sources', ['TMDB_API_KEY', 'TVDB_API_KEY']),
         ('AI providers', ['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY']),
         ('Plex', ['PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN']),
+        ('Radarr', ['RADARR_URL', 'RADARR_API_KEY']),
+        ('Sonarr', ['SONARR_URL', 'SONARR_API_KEY']),
       ] %}
-      {% set grouped_names = ['TMDB_API_KEY', 'TVDB_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN'] %}
+      {% set grouped_names = ['TMDB_API_KEY', 'TVDB_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'PLEX_WEBHOOK_TOKEN', 'RADARR_URL', 'RADARR_API_KEY', 'SONARR_URL', 'SONARR_API_KEY'] %}
       {% set other_keys = keys | rejectattr('name', 'in', grouped_names) | list %}
       {% if other_keys %}{% set key_groups = key_groups + [('Other', other_keys | map(attribute='name') | list)] %}{% endif %}
 
@@ -232,7 +236,7 @@
               class="form-input"
               autocomplete="off"
               spellcheck="false"
-              placeholder="{% if k.secret %}{{ 'Paste a new key, or leave blank to keep it' if k.source else 'Paste a key' }}{% else %}{{ 'New URL, or leave blank to keep it' if k.source else 'http://192.168.1.10:32400' }}{% endif %}"
+              placeholder="{% if k.secret %}{{ 'Paste a new key, or leave blank to keep it' if k.source else 'Paste a key' }}{% else %}{{ 'New URL, or leave blank to keep it' if k.source else ('http://192.168.1.10:7878' if k.name == 'RADARR_URL' else 'http://192.168.1.10:8989' if k.name == 'SONARR_URL' else 'http://192.168.1.10:32400') }}{% endif %}"
             >
             {% if k.secret %}
               <button type="button" class="mono key-reveal" data-reveal="key_{{ k.name }}" aria-pressed="false" aria-controls="key_{{ k.name }}" aria-label="Show {{ k.label }} as you type">Show</button>
@@ -262,6 +266,181 @@
   </form>
 </section>
 
+<!-- ═══════ RADARR AND SONARR (its own form) ═══════ -->
+<section id="arr" class="keys-section settings-section">
+  {% if arr_saved %}
+  <div style="padding:0.75rem 1.25rem; background:rgba(163,207,98,0.1); border:1px solid rgba(163,207,98,0.25); border-radius:6px; margin-bottom:1rem; font-size:0.85rem; color:var(--yours);">
+    Saved.{% if reload_deferred %} The new destinations apply once the current background jobs finish. Wait until then before sending titles.{% endif %}
+  </div>
+  {% endif %}
+  <form method="post" action="/settings/arr">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <fieldset style="border:1px solid var(--border); border-radius:6px; padding:1.25rem; background:var(--surface);">
+      <legend class="mono" style="font-size:0.62rem; letter-spacing:0.12em; text-transform:uppercase; color:var(--accent); padding:0 0.5rem;">Radarr and Sonarr</legend>
+      <p class="section-intro">The watchlist's Send button adds a film to Radarr and a show to Sonarr, monitored, and starts the search. Save the address and API key under Keys first, then test the connection to pick where each one puts its downloads. Left on the first one, a service uses its own first root folder and quality profile.</p>
+      {% for a in arr_services %}
+      <div class="key-group">
+        <span class="mono key-group-label">{{ a.label }}</span>
+        {% with service=a.service, label=a.label, root_folders=a.root_folders, profiles=a.profiles,
+                selected_folder=a.selected_folder, selected_profile=a.selected_profile, message=a.message, ok=a.ok %}
+          {% include "_arr_choices.html" %}
+        {% endwith %}
+        <div style="display:flex; gap:0.75rem; align-items:center; margin-top:0.5rem;">
+          <button type="button" class="btn-ghost" style="padding:0.4rem 0.9rem;"
+            hx-post="/settings/arr/test" hx-vals='{"service": "{{ a.service }}", "_csrf_token": "{{ csrf_token }}"}'
+            hx-target="#arr-{{ a.service }}-choices" hx-swap="outerHTML">Test connection</button>
+        </div>
+      </div>
+      {% endfor %}
+      <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin-top:1.25rem;">
+        <button type="submit" class="btn-primary" style="padding:0.6rem 1.6rem;">Save</button>
+        <span class="mono" style="font-size:0.58rem; color:var(--muted);">Saves only these choices. The keys above have their own Save button.</span>
+      </div>
+    </fieldset>
+  </form>
+</section>
+
+<!-- ═══════ BACKUPS (its own forms) ═══════ -->
+{#- "2026-10-19T03:00:00" -> "Oct 19, 3:00 AM" -#}
+{% macro backup_time(iso) -%}
+  {%- set months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] -%}
+  {%- set hour = iso[11:13] | int -%}
+  {{ months[(iso[5:7] | int) - 1] }} {{ iso[8:10] | int }}, {{ hour % 12 or 12 }}:{{ iso[14:16] }} {{ 'PM' if hour >= 12 else 'AM' }}
+{%- endmacro %}
+{% macro backup_size(n) -%}{{ '%.1f' | format(n / 1048576) }} MB{%- endmacro %}
+{% set bdest = (backup_status.destinations if backup_status and backup_status.destinations else {}) %}
+{% set bfailed = bdest.values() | selectattr('ok', 'false') | list %}
+{% set bfailure = backup_status.failure if backup_status and backup_status.failure else None %}
+{% set bgood = backup_status if backup_status and backup_status.at else None %}
+<section id="backups" class="keys-section settings-section">
+  {% if backup_saved %}
+  <div style="padding:0.75rem 1.25rem; background:rgba(163,207,98,0.1); border:1px solid rgba(163,207,98,0.25); border-radius:6px; margin-bottom:1rem; font-size:0.85rem; color:var(--yours);">
+    Saved.
+  </div>
+  {% endif %}
+
+  <fieldset style="border:1px solid var(--border); border-radius:6px; padding:1.25rem; background:var(--surface);">
+    <legend class="mono" style="font-size:0.62rem; letter-spacing:0.12em; text-transform:uppercase; color:var(--accent); padding:0 0.5rem;">Backups</legend>
+    <p class="section-intro">Streamline makes one backup a day on its own while it runs. Each backup holds the database (ratings, follows, watchlist, Seen it and watch history), your settings, your keys (the ones saved on this page and .env), title overrides, manual lists, what the AI wrote (your taste profile, taste rows and notes on each title), and TMDB's details for your titles. The rest of the cache is left out, because Streamline fetches it again on its own. Backups are not encrypted, so anyone who can open the file can read your keys.</p>
+
+    <div class="run-status run-status-{{ 'running' if backup_running else ('failed' if bfailure or bfailed else ('done' if bgood else 'none')) }}">
+      {% if backup_running %}
+      <div class="run-status-head">
+        <span class="run-status-dot"></span>
+        <span class="run-status-title">Backing up...</span>
+      </div>
+      <p class="run-status-meta">This page reloads by itself when it is done.</p>
+      <span hx-get="/settings/backups/status" hx-trigger="every 2s" hx-swap="none" hidden></span>
+      {% elif bfailure %}
+      <div class="run-status-head">
+        <span class="run-status-dot"></span>
+        <span class="run-status-title">Last backup failed {{ backup_time(bfailure.at) if bfailure.at }}</span>
+      </div>
+      {% if bfailure.error %}<p class="backup-error" style="margin:0.35rem 0 0;">{{ bfailure.error }}</p>{% endif %}
+      {% if bgood %}
+      <p class="run-status-meta mono">Last good backup {{ backup_time(bgood.at) }} &middot; {{ backup_size(bgood.size_bytes or 0) }}</p>
+      {% else %}
+      <p class="run-status-meta">No backup has worked yet.</p>
+      {% endif %}
+      {% elif bgood %}
+      <div class="run-status-head">
+        <span class="run-status-dot"></span>
+        <span class="run-status-title">Last backup {{ backup_time(backup_status.at) }}</span>
+      </div>
+      <p class="run-status-meta mono">{{ backup_size(backup_status.size_bytes) }} &middot; saved on the server</p>
+      {% if bdest %}
+      <ul class="backup-dests">
+        {% for kind, label in [('folder', 'Second folder'), ('cloud', 'Cloud')] if bdest.get(kind) %}
+        {% set d = bdest[kind] %}
+        <li>
+          <span class="key-dot {{ 'key-dot-here' if d.ok else 'key-dot-off backup-dot-bad' }}"></span>
+          <span>{{ label }} <span class="mono backup-where">{{ d.where }}</span>: {{ 'copied' if d.ok else 'did not work' }}</span>
+          {% if not d.ok and d.error %}<span class="backup-error">{{ d.error }}</span>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% else %}
+      <p class="run-status-meta">No backup has been made yet.</p>
+      {% endif %}
+    </div>
+
+    <div class="run-list" style="margin-top:1rem;">
+      <div class="run-item">
+        <div class="run-item-text">
+          <span class="run-item-name">Back up now <span class="run-tag run-tag-free mono">Free</span></span>
+          <span class="run-item-desc">Makes a backup right away and copies it to the places set below.</span>
+        </div>
+        <form method="post" action="/settings/backups" class="run-form">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+          <div class="run-control">
+            <button type="submit" class="btn-ghost run-btn"{{ ' disabled' if backup_running }}>Back up now</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="key-group">
+      <span class="mono key-group-label">Saved on the server</span>
+      {% if backups %}
+      <ul class="backup-list">
+        {% for b in backups %}
+        <li class="backup-row">
+          <span class="backup-when">{{ backup_time(b.at.isoformat()) }}</span>
+          <span class="mono backup-size">{{ backup_size(b.size_bytes) }}</span>
+          <a class="mono backup-get" href="/settings/backups/{{ b.name }}" download>Download</a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="form-hint" style="margin:0.6rem 0 0;">None yet.</p>
+      {% endif %}
+      <p class="form-hint backup-restore">To restore, stop the app, unzip a backup into the Streamline folder, then start the app. <a href="https://streamline-docs.pages.dev/guides/backups/" target="_blank" rel="noopener">How to restore</a></p>
+    </div>
+
+    <form method="post" action="/settings/backups/places" autocomplete="off" class="key-group" style="margin-top:1.5rem;">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+      <span class="mono key-group-label">Extra copies</span>
+      <div class="key-row">
+        <div class="key-meta">
+          <label class="form-label" for="backup_folder">Second folder</label>
+          <span class="form-hint">Blank turns it off.</span>
+        </div>
+        <div class="key-field">
+          <input id="backup_folder" type="text" name="backup_folder" value="{{ backup_settings.folder }}" class="form-input" spellcheck="false" placeholder="/mnt/nas/streamline">
+          <span class="form-hint">The full path of a folder the server can see, like a mounted NAS share.</span>
+        </div>
+      </div>
+      <div class="key-row">
+        <div class="key-meta">
+          <label class="form-label" for="backup_rclone_remote">Cloud</label>
+          <span class="form-hint">Blank turns it off.</span>
+        </div>
+        <div class="key-field">
+          <input id="backup_rclone_remote" type="text" name="backup_rclone_remote" value="{{ backup_settings.rclone_remote }}" class="form-input" spellcheck="false" placeholder="gdrive:Streamline">
+          {% if not rclone_installed %}
+          <span class="form-hint key-warn">rclone isn't installed on the server, so cloud copies won't work until it is.</span>
+          {% endif %}
+          <span class="form-hint">Set up the cloud account once in a terminal on the server with <span class="mono">rclone config</span> (for Google Drive, choose "drive"). Then enter the remote name and a folder, like <span class="mono">gdrive:Streamline</span>.</span>
+        </div>
+      </div>
+      <div class="key-row">
+        <div class="key-meta">
+          <label class="form-label" for="backup_keep">Backups to keep</label>
+        </div>
+        <div class="key-field">
+          <input id="backup_keep" type="number" name="backup_keep" value="{{ backup_settings.keep }}" class="form-input" style="width:80px;" min="1" max="100" required>
+          <span class="form-hint">How many backups each place keeps. Older ones are removed.</span>
+        </div>
+      </div>
+      <div style="display:flex; gap:1rem; align-items:center; flex-wrap:wrap; margin-top:1.25rem;">
+        <button type="submit" class="btn-primary" style="padding:0.6rem 1.6rem;">Save</button>
+        <span class="mono" style="font-size:0.58rem; color:var(--muted);">Saves only where backups go.</span>
+      </div>
+    </form>
+  </fieldset>
+</section>
+
 <form method="post" action="/settings" style="display:flex; flex-direction:column; gap:1.5rem;">
   <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
 
@@ -278,13 +457,14 @@
         <option value="anthropic" {{ 'selected' if cfg.provider == 'anthropic' }}>Anthropic (Claude)</option>
         <option value="gemini" {{ 'selected' if cfg.provider == 'gemini' }}>Google (Gemini)</option>
         <option value="openai" {{ 'selected' if cfg.provider == 'openai' }}>OpenAI / Compatible</option>
+        <option value="tollfree" {{ 'selected' if cfg.provider == 'tollfree' }}>tollfree (subscriptions, no API cost)</option>
       </select>
       <span class="form-hint">Active provider for all LLM calls. Override per-query with --provider.</span>
     </div>
 
-    {% set default_key_envs = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY'} %}
+    {% set default_key_envs = {'anthropic': 'ANTHROPIC_API_KEY', 'gemini': 'GEMINI_API_KEY', 'openai': 'OPENAI_API_KEY', 'tollfree': 'TOLLFREE_API_KEY'} %}
     <div style="margin-top:1rem;">
-      {% for p in ['anthropic', 'gemini', 'openai'] %}
+      {% for p in ['anthropic', 'gemini', 'openai', 'tollfree'] %}
       <div data-provider-panel="{{ p }}" style="display:{{ 'block' if p == cfg.provider else 'none' }};">
         <div class="form-grid" style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
           <div class="form-row">
@@ -395,6 +575,12 @@
       <input id="disney_profiles" type="text" name="disney_profiles" value="{{ disney_profiles }}" class="form-input" style="max-width:420px;" placeholder="All profiles">
       <span class="form-hint">Profile names, separated by commas. Leave empty to keep every profile in the export.</span>
     </div>
+
+    <div class="form-row" style="margin-top:1rem;">
+      <label class="form-label" for="netflix_profiles">Netflix profiles to keep</label>
+      <input id="netflix_profiles" type="text" name="netflix_profiles" value="{{ netflix_profiles }}" class="form-input" style="max-width:420px;" placeholder="All profiles">
+      <span class="form-hint">Profile names, separated by commas. Leave empty to keep every profile in the export.</span>
+    </div>
   </fieldset>
 
   <!-- Mood Match + On Deck -->
@@ -463,7 +649,7 @@
       <div class="run-item">
         <div class="run-item-text">
           <span class="run-item-name">{{ label }}
-            {% if paid %}<span class="run-tag run-tag-paid mono">Paid</span>{% elif action != 'refresh_data' %}<span class="run-tag run-tag-free mono">Free</span>{% endif %}</span>
+            {% if paid %}<span class="run-tag run-tag-paid mono">Uses AI</span>{% elif action != 'refresh_data' %}<span class="run-tag run-tag-free mono">Free</span>{% endif %}</span>
           <span class="run-item-desc">{{ desc }}</span>
         </div>
         {{ run_controls('rebuild-' ~ action, label, paid=paid, form_id='run-' ~ action) }}
@@ -694,17 +880,9 @@
     margin: 0;
     padding: 0 0 0.25rem;
     display: flex;
+    flex-wrap: wrap;
     gap: 0.4rem;
-    overflow-x: auto;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    /* Fade the right edge so a clipped chip reads as "scroll for more". */
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
-            mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
   }
-  .settings-toc ul::-webkit-scrollbar { display: none; }
-  .settings-toc li { flex-shrink: 0; }
-  .settings-toc li:last-child { padding-right: 1.5rem; }
   .settings-toc a {
     display: block;
     font-family: 'JetBrains Mono', monospace;
@@ -755,10 +933,7 @@
       overflow: visible;
       padding: 0;
       border-left: 1px solid var(--border);
-      -webkit-mask-image: none;
-              mask-image: none;
     }
-    .settings-toc li:last-child { padding-right: 0; }
     .settings-toc a {
       border: none;
       border-radius: 0;
@@ -891,6 +1066,38 @@
     overflow-wrap: anywhere;
   }
   .key-warn .mono { font-size: 0.64rem; }
+
+  /* Backups */
+  .backup-dests { list-style: none; margin: 0.55rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+  .backup-dests li {
+    position: relative; padding-left: 1rem; min-width: 0;
+    font-size: 0.74rem; color: var(--body); line-height: 1.5; overflow-wrap: anywhere;
+  }
+  .backup-dests .key-dot { position: absolute; left: 0; top: 0.45rem; }
+  .backup-dot-bad { border-color: var(--accent); }
+  .backup-where { font-size: 0.66rem; color: var(--muted); }
+  .backup-error { display: block; font-size: 0.7rem; color: #e88; }
+  .backup-list { list-style: none; margin: 0; padding: 0; }
+  .backup-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 0.25rem 1.25rem;
+    align-items: baseline;
+    padding: 0.55rem 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .backup-row > * { min-width: 0; }
+  .backup-when { font-size: 0.8rem; color: var(--text); }
+  .backup-size { font-size: 0.64rem; color: var(--muted); letter-spacing: 0.03em; text-align: right; }
+  .backup-get { font-size: 0.6rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent2); white-space: nowrap; }
+  @media (hover: hover) {
+    .backup-get:hover { color: var(--text); }
+  }
+  .backup-restore { margin: 0.7rem 0 0; display: block; }
+  .backup-restore a { color: var(--accent2); }
+  @media (max-width: 639px) {
+    .backup-row { gap: 0.25rem 0.9rem; }
+  }
 
   /* Watch-history exports */
   .export-list { display: flex; flex-direction: column; }

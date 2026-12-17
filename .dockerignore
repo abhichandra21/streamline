@@ -6,6 +6,8 @@ venv.*
 .env
 .env.*
 config.local.yaml
+# The app-data folder compose.yaml mounts (keys, database, exports).
+config/
 data*
 logs
 recommender/cache

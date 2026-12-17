@@ -29,6 +29,7 @@ log = logging.getLogger("recommender.plex")
 
 PROVIDER = "plex"
 SCROBBLE_EVENT = "media.scrobble"
+LIBRARY_NEW_EVENT = "library.new"
 REQUEST_TIMEOUT_SECONDS = 5
 
 # Install-local: the time the last complete rating sync started (epoch seconds).
@@ -107,6 +108,25 @@ class PlexClient:
             )
             items.extend(container.get("Metadata", []))
         return items
+
+    def server_name(self) -> str:
+        """Return the Plex server's own name, or "Plex" if it has none."""
+        return str(self._get("/").get("friendlyName") or "").strip() or "Plex"
+
+    def library_tmdb_ids(self) -> dict[str, set[int]]:
+        """Return the TMDB IDs of every movie and show in the libraries, by content type."""
+        ids: dict[str, set[int]] = {"movie": set(), "tv": set()}
+        for section in self._get("/library/sections").get("Directory", []):
+            content_type = _RATED_TYPES.get(section.get("type"))
+            if content_type is None:
+                continue
+            container = self._get(
+                f"/library/sections/{section['key']}/all", params={"includeGuids": "1"})
+            for item in container.get("Metadata", []):
+                tmdb_id = tmdb_id_from_guids(item.get("Guid"))
+                if tmdb_id is not None:
+                    ids[content_type].add(tmdb_id)
+        return ids
 
 
 def client_from_config() -> PlexClient | None:

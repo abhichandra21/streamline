@@ -3,10 +3,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PIDFILE="$SCRIPT_DIR/.web.pid"
-LOGFILE="$SCRIPT_DIR/logs/web.log"
 VENV="$SCRIPT_DIR/.venv"
 
-# Load environment first so .env can override STREAMLINE_PORT/HOST below.
+# Load environment first so .env can override STREAMLINE_HOME/PORT/HOST below.
 if [ -f "$SCRIPT_DIR/.env" ]; then
     set -a; source "$SCRIPT_DIR/.env"; set +a
 fi
@@ -30,6 +29,18 @@ python3 -c "import anthropic, flask, rich" 2>/dev/null || {
     exit 1
 }
 
+# Ask config.py for the app home so the launcher and the app never disagree;
+# a bad STREAMLINE_HOME or config.local.yaml fails here with its message.
+# Only start, restart and logs need it: stop and status work from the PID file
+# and port, so broken settings never block shutting the app down.
+resolve_app_home() {
+    if ! APP_HOME="$(cd "$SCRIPT_DIR" && "$VENV/bin/python3" -c "import config; print(config.APP_HOME)" 2>&1)"; then
+        echo "$APP_HOME" >&2
+        exit 1
+    fi
+    LOGFILE="$APP_HOME/logs/web.log"
+}
+
 is_running() {
     [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
 }
@@ -48,6 +59,7 @@ wait_for_port() {
 }
 
 start() {
+    resolve_app_home
     if is_running; then
         echo "Already running (PID $(cat "$PIDFILE")). http://$HOST:$PORT"
         return 0
@@ -61,14 +73,14 @@ start() {
 
     # Missing keys or a missing first build don't stop the start: the web UI
     # sends you to Settings to add keys and build the library.
-    if [ ! -f "$SCRIPT_DIR/recommender/cache/taste_profile.txt" ] || [ ! -f "$SCRIPT_DIR/recommender/cache/watch_index.json" ]; then
+    if [ ! -f "$APP_HOME/recommender/cache/taste_profile.txt" ] || [ ! -f "$APP_HOME/recommender/cache/watch_index.json" ]; then
         echo "Note: no library built yet. Open the web UI to set it up."
     fi
     if ! "$VENV/bin/python3" -c "from recommender.web import validate_config; validate_config()" 2>&1; then
         echo "Note: keys or provider settings need attention. Open Settings in the web UI."
     fi
 
-    mkdir -p "$SCRIPT_DIR/logs"
+    mkdir -p "$APP_HOME/logs"
     echo "Starting Streamline web UI on http://$HOST:$PORT ..."
     export STREAMLINE_HOST="$HOST"
     export STREAMLINE_PORT="$PORT"
@@ -177,6 +189,7 @@ status() {
 }
 
 logs() {
+    resolve_app_home
     if [ -f "$LOGFILE" ]; then
         tail -${2:-50} "$LOGFILE"
     else
@@ -188,7 +201,8 @@ case "${1:-start}" in
     start)   start ;;
     stop)    stop ;;
     status)  status ;;
-    restart) stop; start ;;
+    # Check the settings before stopping, so a bad setting leaves the app running.
+    restart) resolve_app_home; stop; start ;;
     logs)    logs "$@" ;;
     *)       echo "Usage: $0 {start|stop|status|restart|logs}" ;;
 esac

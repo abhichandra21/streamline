@@ -4,6 +4,9 @@ Reads non-secret settings from config.yaml plus optional local overrides from
 config.local.yaml. Secrets come from the environment, or from data/keys.env
 when they were saved on the Settings page. All module-level attributes are
 available as before for backward compat.
+
+STREAMLINE_HOME selects one folder for all app data; when unset, the
+checkout layout is kept (see APP_HOME below).
 """
 
 import os
@@ -13,8 +16,66 @@ import yaml
 
 _ROOT = Path(__file__).parent
 
+
+def _resolve_app_home(value: str) -> Path:
+    """Prepare the folder STREAMLINE_HOME selects for all app data.
+
+    Creates it when missing. An unusable folder stops the app with a clear
+    message: falling back to another location would open an empty library.
+    """
+    home = Path(value).expanduser()
+    if home.exists() and not home.is_dir():
+        raise SystemExit(f"STREAMLINE_HOME points at a file, not a folder: {home}")
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit(f"STREAMLINE_HOME cannot be used as a folder: {home} ({exc})") from exc
+    home = home.resolve()
+    if not os.access(home, os.R_OK | os.W_OK | os.X_OK):
+        raise SystemExit(f"STREAMLINE_HOME is not readable and writable: {home}")
+    return home
+
+
+def _check_old_layout(home: Path, root: Path) -> None:
+    """Refuse to open an empty library when the checkout still holds the data.
+
+    A selected home without a database while the checkout has one means the
+    data was left behind: an old Docker compose file mounting data/ at
+    /app/data, or a STREAMLINE_HOME set on a checkout that already has a
+    library. Starting anyway would scatter new plays and ratings across both
+    folders and lose them when the container is replaced.
+    """
+    if (home / "data" / "streamline.db").exists():
+        return
+    old = root / "data" / "streamline.db"
+    if old.exists():
+        raise SystemExit(
+            f"STREAMLINE_HOME is {home}, which has no data/streamline.db, but one exists at {old}. "
+            "Move the data into the STREAMLINE_HOME folder first (see \"Upgrading from the old "
+            "layout\" in https://streamline-docs.pages.dev/guides/docker/), or unset "
+            "STREAMLINE_HOME. Starting here would open an empty library and lose new data."
+        )
+
+
+# One folder for all app data: the database, saved keys, local settings,
+# imported history, caches, generated profiles and logs. Unset keeps today's
+# checkout layout, so existing installations keep working untouched. The
+# folder holds the same relative layout as a checkout (data/,
+# recommender/cache/, logs/, config.local.yaml). config.yaml itself ships
+# with the application and stays in the checkout or image.
+_home = os.environ.get("STREAMLINE_HOME", "").strip()
+if _home:
+    APP_HOME = _resolve_app_home(_home)
+    _check_old_layout(APP_HOME, _ROOT)
+else:
+    APP_HOME = _ROOT
+
+DATA_DIR = APP_HOME / "data"
+CACHE_ROOT = APP_HOME / "recommender" / "cache"
+LOG_DIR = APP_HOME / "logs"
+
 _CONFIG_PATH = _ROOT / "config.yaml"
-_LOCAL_CONFIG_PATH = _ROOT / "config.local.yaml"
+LOCAL_CONFIG_PATH = APP_HOME / "config.local.yaml"
 
 
 def _load_yaml(path: Path) -> dict:
@@ -35,7 +96,7 @@ def _merge_dicts(base: dict, override: dict) -> dict:
     return merged
 
 
-_cfg = _merge_dicts(_load_yaml(_CONFIG_PATH), _load_yaml(_LOCAL_CONFIG_PATH))
+_cfg = _merge_dicts(_load_yaml(_CONFIG_PATH), _load_yaml(LOCAL_CONFIG_PATH))
 
 # ── Logging ──
 LOG_LEVEL = os.environ.get("LOG_LEVEL", _cfg.get("log_level", "WARNING")).upper()
@@ -47,8 +108,9 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", _cfg.get("log_level", "WARNING")).upper(
 SETTINGS_KEY_NAMES = (
     "TMDB_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY",
     "TVDB_API_KEY", "PLEX_URL", "PLEX_TOKEN", "PLEX_WEBHOOK_TOKEN",
+    "RADARR_URL", "RADARR_API_KEY", "SONARR_URL", "SONARR_API_KEY",
 )
-KEYS_PATH = _ROOT / "data/keys.env"
+KEYS_PATH = DATA_DIR / "keys.env"
 
 
 def read_keys_file(path: Path = KEYS_PATH) -> dict[str, str]:
@@ -83,12 +145,18 @@ PLEX_URL = _secret("PLEX_URL")
 PLEX_TOKEN = _secret("PLEX_TOKEN")
 # TheTVDB: followed shows' release times on On Deck (see recommender/tvdb.py).
 TVDB_API_KEY = _secret("TVDB_API_KEY")
+# Radarr and Sonarr: the watchlist's "Send to" button (see recommender/arr.py).
+RADARR_URL = _secret("RADARR_URL")
+RADARR_API_KEY = _secret("RADARR_API_KEY")
+SONARR_URL = _secret("SONARR_URL")
+SONARR_API_KEY = _secret("SONARR_API_KEY")
 
 LLM_DEFAULT_API_KEY_ENVS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
     "openai": "OPENAI_API_KEY",
     "local": "OPENAI_API_KEY",  # local endpoints don't require a real key
+    "tollfree": "TOLLFREE_API_KEY",
 }
 
 # ── LLM settings ──
@@ -98,6 +166,8 @@ LLM_MODELS: dict[str, dict[str, object]] = _cfg.get("models", {
     "gemini": {"fast": "gemini-2.5-flash", "reason": "gemini-2.5-flash"},
     "openai": {"fast": "gpt-4.1-mini", "reason": "gpt-4.1", "base_url": None},
     "local": {"fast": "llama3.2", "reason": "llama3.2", "base_url": "http://localhost:11434/v1"},
+    "tollfree": {"fast": "claude/haiku-5-5", "reason": "claude/sonnet-5-5",
+                 "base_url": "http://127.0.0.1:8096/v1", "timeout_scale": 3},
 })
 
 
@@ -130,6 +200,7 @@ TOKENS_RANKING = _llm_cfg.get("tokens_ranking", 2000)
 TOKENS_SUGGESTIONS = _llm_cfg.get("tokens_suggestions", 1000)
 TOKENS_PROFILE_BATCH = _llm_cfg.get("tokens_profile_batch", 13000)
 TOKENS_PROFILE_MERGE = _llm_cfg.get("tokens_profile_merge", 26000)
+TOKENS_PROFILE_CLUSTERS = _llm_cfg.get("tokens_profile_clusters", 8000)
 TOKENS_ABANDONED = _llm_cfg.get("tokens_abandoned", 500)
 
 # Taste profile
@@ -183,6 +254,9 @@ WIZARD_MAX_TOKENS = int(_wizard.get("max_tokens", 2000))
 # ── Streaming availability ──
 WATCH_REGION = _cfg.get("watch_region", "US")
 STREAMING_PLATFORMS: list[str] = _cfg.get("streaming_platforms", [])
+# Where Radarr and Sonarr put what the watchlist sends them. Blank means the
+# service's first root folder and first quality profile.
+ARR_SETTINGS: dict = _cfg.get("arr") or {}
 
 # ── Data paths ──
 _paths = _cfg.get("platform_paths", {})
@@ -206,7 +280,7 @@ def _resolve_platform_paths(platform: str, default: str | None) -> list[str]:
         # Missing key: keep repo default if one exists.
         if default is None:
             return []
-        return [str(_ROOT / default)]
+        return [str(APP_HOME / default)]
 
     raw = _paths[platform]
 
@@ -222,8 +296,8 @@ def _resolve_platform_paths(platform: str, default: str | None) -> list[str]:
     else:
         raise TypeError(f"platform_paths.{platform} must be a string, list, or null, got {type(raw).__name__}")
 
-    # Filter out any empty strings, then resolve against _ROOT.
-    return [str(_ROOT / p) for p in paths if p]
+    # Filter out any empty strings, then resolve against APP_HOME.
+    return [str(APP_HOME / p) for p in paths if p]
 
 
 PLATFORM_PATHS: dict[str, list[str]] = {
@@ -234,31 +308,38 @@ PLATFORM_PATHS: dict[str, list[str]] = {
     "hbo": _resolve_platform_paths("hbo", None),
 }
 DISNEY_PROFILES: list[str] = list(_cfg.get("disney_profiles", []) or [])
-MANUAL_TV_PATH = str(_ROOT / _cfg.get("manual_tv_path", "data/manual/tv.csv"))
-MANUAL_MOVIES_PATH = str(_ROOT / _cfg.get("manual_movies_path", "data/manual/movies.csv"))
-OVERRIDES_PATH = str(_ROOT / _cfg.get("overrides_path", "data/overrides.json"))
-EVENT_DB_PATH = str(_ROOT / _cfg.get("event_db_path", "data/streamline.db"))
+NETFLIX_PROFILES: list[str] = list(_cfg.get("netflix_profiles", []) or [])
+MANUAL_TV_PATH = str(APP_HOME / _cfg.get("manual_tv_path", "data/manual/tv.csv"))
+MANUAL_MOVIES_PATH = str(APP_HOME / _cfg.get("manual_movies_path", "data/manual/movies.csv"))
+OVERRIDES_PATH = str(APP_HOME / _cfg.get("overrides_path", "data/overrides.json"))
+EVENT_DB_PATH = str(APP_HOME / _cfg.get("event_db_path", "data/streamline.db"))
 
-# ── Cache paths (fixed, not user-configurable) ──
-CACHE_DIR = str(_ROOT / "recommender/cache/tmdb")
-ENRICHMENT_CACHE_DIR = str(_ROOT / "recommender/cache/enrichments")
-PROVIDERS_CACHE_DIR = str(_ROOT / "recommender/cache/providers")
+# ── Backups ──
+_backup = _cfg.get("backup", {}) or {}
+BACKUP_KEEP = int(_backup.get("keep") or 7)
+BACKUP_FOLDER = (_backup.get("folder") or "").strip() or None
+BACKUP_RCLONE_REMOTE = (_backup.get("rclone_remote") or "").strip() or None
+
+# ── Cache paths (under CACHE_ROOT; not user-configurable) ──
+CACHE_DIR = str(CACHE_ROOT / "tmdb")
+ENRICHMENT_CACHE_DIR = str(CACHE_ROOT / "enrichments")
+PROVIDERS_CACHE_DIR = str(CACHE_ROOT / "providers")
 # Find page: US now-playing ids on a 6h TTL.
-FIND_CACHE_DIR = str(_ROOT / "recommender/cache/find")
-RELEASE_CACHE_DIR = str(_ROOT / "recommender/cache/releases")
+FIND_CACHE_DIR = str(CACHE_ROOT / "find")
+RELEASE_CACHE_DIR = str(CACHE_ROOT / "releases")
 # Followed shows' regular air times (recommender/tvdb.py).
-TVDB_CACHE_DIR = str(_ROOT / "recommender/cache/tvdb")
+TVDB_CACHE_DIR = str(CACHE_ROOT / "tvdb")
 # Local copy of IMDb's daily ratings dataset (recommender/imdb_ratings.py).
-IMDB_RATINGS_DB_PATH = str(_ROOT / "recommender/cache/imdb_ratings.db")
-TASTE_PROFILE_PATH = str(_ROOT / "recommender/cache/taste_profile.txt")
-STRUCTURED_TASTE_PROFILE_PATH = str(_ROOT / "recommender/cache/taste_profile_structured.json")
+IMDB_RATINGS_DB_PATH = str(CACHE_ROOT / "imdb_ratings.db")
+TASTE_PROFILE_PATH = str(CACHE_ROOT / "taste_profile.txt")
+STRUCTURED_TASTE_PROFILE_PATH = str(CACHE_ROOT / "taste_profile_structured.json")
 # Taste tags per loved title, the household's theme map, and saved row words.
-TASTE_TAGS_PATH = str(_ROOT / "recommender/cache/taste_tags.json")
-TASTE_THEMES_PATH = str(_ROOT / "recommender/cache/taste_themes.json")
-TASTE_WORDS_PATH = str(_ROOT / "recommender/cache/taste_words.json")
-TASTE_PLACEMENTS_PATH = str(_ROOT / "recommender/cache/taste_placements.json")
-WATCH_INDEX_PATH = str(_ROOT / "recommender/cache/watch_index.json")
-FEEDBACK_PATH = str(_ROOT / "recommender/cache/feedback.json")
-TMDB_AUDIT_PATH = str(_ROOT / "recommender/cache/logs/tmdb_audit.txt")
-PROFILE_STALE_FLAG = str(_ROOT / "recommender/cache/.profile_stale")
-APP_LOG_PATH = str(_ROOT / "logs/app.log")
+TASTE_TAGS_PATH = str(CACHE_ROOT / "taste_tags.json")
+TASTE_THEMES_PATH = str(CACHE_ROOT / "taste_themes.json")
+TASTE_WORDS_PATH = str(CACHE_ROOT / "taste_words.json")
+TASTE_PLACEMENTS_PATH = str(CACHE_ROOT / "taste_placements.json")
+WATCH_INDEX_PATH = str(CACHE_ROOT / "watch_index.json")
+FEEDBACK_PATH = str(CACHE_ROOT / "feedback.json")
+TMDB_AUDIT_PATH = str(CACHE_ROOT / "logs/tmdb_audit.txt")
+PROFILE_STALE_FLAG = str(CACHE_ROOT / ".profile_stale")
+APP_LOG_PATH = str(LOG_DIR / "app.log")

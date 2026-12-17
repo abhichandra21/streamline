@@ -1,3 +1,4 @@
+import collections
 import json
 import logging
 import math
@@ -31,9 +32,9 @@ PLATFORM_ALIASES: dict[str, str] = {
     "apple tv": "Apple TV Plus",
     "apple tv+": "Apple TV Plus",
     "apple": "Apple TV Plus",
-    "hbo": "Max",
-    "hbo max": "Max",
-    "max": "Max",
+    "hbo": "HBO Max",
+    "hbo max": "HBO Max",
+    "max": "HBO Max",
     "disney": "Disney Plus",
     "disney+": "Disney Plus",
     "disney plus": "Disney Plus",
@@ -59,6 +60,47 @@ PLATFORM_ALIASES: dict[str, str] = {
     "now": "Now TV",
 }
 
+# Brand grouping for granular TMDB streaming-provider names (consolidates
+# ad-supported tiers, channel resells, and aliases). Used both to match a
+# requested platform and to display providers on cards. Mirrors the
+# client-side canonicalProvider() on the Searches page.
+_PROVIDER_SUFFIXES = (" with ads", " amazon channel", " apple tv channel",
+                      " roku premium channel")
+_PROVIDER_BRANDS = (
+    ("netflix", "Netflix"),
+    ("amazon prime", "Amazon Prime Video"),
+    ("prime video", "Amazon Prime Video"),
+    ("disney", "Disney+"),
+    ("paramount", "Paramount+"),
+    ("britbox", "BritBox"),
+    ("acorn", "Acorn TV"),
+    ("apple tv", "Apple TV+"),
+    ("hulu", "Hulu"),
+    ("peacock", "Peacock"),
+    ("hbo", "HBO Max"),
+)
+
+
+def _canonical_provider(raw: str) -> str:
+    low = (raw or "").strip().lower()
+    for suffix in _PROVIDER_SUFFIXES:
+        if low.endswith(suffix):
+            low = low[: -len(suffix)].strip()
+    # TMDB called HBO Max plain "Max" for a while, and saved provider files
+    # never expire. Matched exactly, since "max" is inside "Cinemax".
+    if low == "max":
+        return "HBO Max"
+    for keyword, label in _PROVIDER_BRANDS:
+        if keyword in low:
+            return label
+    return low.title()
+
+
+def _on_platforms(provider_names: list[str] | None, requested_brands: list[str]) -> bool:
+    """True if any of a title's TMDB provider names is one of the requested brands."""
+    return any(_canonical_provider(n) in requested_brands for n in (provider_names or []))
+
+
 MIN_QUERY_MATCH_SCORE = 0.6
 
 
@@ -73,7 +115,7 @@ class QueryIntent:
     year_from: int | None
     year_to: int | None
     unwatched_only: bool
-    special_intent: str | None  # "abandoned", "watchlist", "family", or None
+    special_intent: str | None  # "title_verdict", "watchlist", "family", or None
     content_type: str           # "tv", "movie", or "both"
     top_n: int                  # default 3; 1 for "the single best", higher for "many options"
     platforms: list[str]        # e.g. ["Netflix"] from "spy thriller on Netflix"
@@ -237,16 +279,26 @@ def parse_intent(
         '- mood_descriptors: list of mood/tone words e.g. ["slow-burn", "feel-good"]\n'
         '- similar_to: list of title names for similarity search\n'
         '- max_runtime_minutes: integer or null\n'
-        '- year_from: integer or null\n'
+        '- year_from: integer or null'
+        + (f'. By default only titles from {config.MIN_YEAR} on are searched. Set year_from '
+           'when the query clearly asks for older work: a decade ("70s thrillers"), "classic" '
+           'or "old", an era, or a director or star known mainly for older work. Do not set it '
+           'just because a similar_to title is old.'
+           if config.MIN_YEAR > 0 else '')
+        + '\n'
         '- year_to: integer or null\n'
         '- unwatched_only: boolean (default true)\n'
-        '- special_intent: one of "abandoned", "watchlist", "family" or null\n'
+        '- special_intent: one of "title_verdict", "watchlist", "family" or null. '
+        'Use "title_verdict" when the query asks for a verdict on one named title, however it '
+        'is worded: would I like X, should I watch X, is X for me, is X worth it, what do you '
+        'think of X, should I finish X, should I go back to X. Put that title alone in '
+        'similar_to.\n'
         '- content_type: "tv", "movie", or "both"\n'
         f'- top_n: integer — default is {config.DEFAULT_TOP_N}; use 1 only if user asks for '
         '"the single best" or "one recommendation"; use 5-10 for "a lot" or "many options"\n'
         '- platforms: list of streaming platform names the user wants e.g. ["Netflix"] '
         'from "on Netflix" or "available on Prime" — use exact names like '
-        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "Max", "Disney Plus", '
+        '"Netflix", "Amazon Prime Video", "Apple TV Plus", "HBO Max", "Disney Plus", '
         '"Paramount Plus", "Peacock", "Hulu"; empty list if no platform specified\n'
         f'{context_section}\n'
         f'Query: "{query}"'
@@ -321,7 +373,10 @@ def rank_candidates(
 ) -> list[Recommendation]:
     """Rank candidates against taste profile."""
     log.debug("Ranking %d candidates for query: %r (top_n=%d)", len(candidates), query, top_n)
-    meta_by_title = {c.title: c for c in candidates}
+    # Picks come back by candidate number, since two candidates can share a
+    # title. A bare title is accepted only when it names a single candidate.
+    title_counts = collections.Counter(c.title for c in candidates)
+    meta_by_title = {c.title: c for c in candidates if title_counts[c.title] == 1}
 
     cands_str = '\n'.join(
         f"{i+1}. {c.title}, {c.release_year or 'year unknown'}, "
@@ -352,6 +407,7 @@ def rank_candidates(
         'If you would have to qualify the explanation, as in "only partly a spy show", '
         '"more propulsive than slow-burn" or "better for older kids", it does not fit.\n\n'
         'Return ONLY valid JSON: a list of objects with fields:\n'
+        '- id: integer (the candidate\'s number from the list above)\n'
         '- title: string (exact title from candidates)\n'
         '- fits_request: boolean (true only if it fits every part of the query)\n'
         '- explanation: string (1-2 sentences why this fits the query and this user)\n'
@@ -369,11 +425,24 @@ def rank_candidates(
         log.warning("Failed to parse ranking response: %s", exc)
         return []
     results = []
+    picked: set[int] = set()
     for item in ranked:
         title = item.get('title', '')
-        if title not in meta_by_title:
+        number = item.get('id')
+        numbered = (isinstance(number, int) and not isinstance(number, bool)
+                    and 1 <= number <= len(candidates))
+        # A number whose candidate has another title is a slip; a unique title wins.
+        if numbered and (candidates[number - 1].title == title or title not in meta_by_title):
+            index = number - 1
+        elif title in meta_by_title:
+            index = candidates.index(meta_by_title[title])
+        else:
             log.debug("Ranked title not in candidates, skipping: %r", title)
             continue
+        if index in picked:
+            continue
+        meta = candidates[index]
+        title = meta.title
         if item.get('fits_request') is False:
             log.debug("Ranker says title misses part of the request, skipping: %r", title)
             continue
@@ -381,7 +450,7 @@ def rank_candidates(
         if score < MIN_QUERY_MATCH_SCORE:
             log.debug("Ranked title below query threshold, skipping: %r (score=%.2f)", title, score)
             continue
-        meta = meta_by_title[title]
+        picked.add(index)
         results.append(Recommendation(
             title=title,
             content_type=meta.content_type,
@@ -390,50 +459,139 @@ def rank_candidates(
             genres=meta.genres,
             explanation=item.get('explanation', ''),
             rating_source=meta.rating_source,
+            tmdb_id=meta.tmdb_id,
         ))
     log.debug("Ranking returned %d results", len(results))
     return results[:top_n]
 
 
-def _handle_abandoned(query: str, intent: QueryIntent, ctx: RecommendContext) -> list[Recommendation]:
-    """Handle 'I started X and stopped — worth finishing?' queries."""
-    target = intent.similar_to[0] if intent.similar_to else query
-    log.debug("Handling abandoned query for target: %r", target)
+# Sources whose exports record how long each play lasted. Manual lists, Seen it,
+# Max and Disney+ get a made-up duration per title, so their time means nothing.
+REAL_DURATION_PLATFORMS = frozenset({"netflix", "prime", "apple_tv", "plex"})
 
+_MARKDOWN = re.compile(r"(\*+|__|`|^#+\s*)", re.MULTILINE)
+
+
+def _norm_title(title: str) -> str:
+    return re.sub(r"\s*\([^)]*\)", "", title.lower()).strip()
+
+
+def _verdict_lookup(target: str, content_type: str, ctx: RecommendContext) -> TmdbMetadata | None:
+    """The TMDB title a one-title question is about; an exact title match wins."""
+    types = ["tv", "movie"] if content_type == "both" else [content_type]
+    found = [m for m in (ctx.tmdb_client.get_metadata(target, ct) for ct in types) if m]
+    if not found:
+        return None
+    exact = [m for m in found if _norm_title(m.title) == _norm_title(target)]
+    return max(exact or found, key=lambda m: m.vote_count)
+
+
+def _verdict_watch_facts(meta: TmdbMetadata, ctx: RecommendContext) -> str:
+    # Exports often spell a title differently from TMDB ("Veep:"), so also take
+    # the export spellings the watch index matched to this TMDB ID.
+    names = {_norm_title(meta.title)} | {
+        _norm_title(entry["title"]) for entry in ctx.watch_index.entries
+        if entry.get("tmdb_id") == meta.tmdb_id and entry.get("content_type") == meta.content_type
+    }
     matching = [
         e for e in ctx.events
-        if (target.lower() in e.title.lower() or target.lower() in e.series_name.lower())
-        and (intent.content_type == 'both' or e.content_type == intent.content_type)
+        if _norm_title(e.series_name if e.content_type == "tv" else e.title) in names
     ]
-    if not matching:
-        log.debug("No matching events found for abandoned target")
-        return []
+    seen_it = bool(ctx.user_state and ctx.user_state.is_manually_watched(meta))
+    marked = seen_it or ctx.watch_index.is_watched(meta)
+    lines = []
+    real = [e for e in matching if e.platform in REAL_DURATION_PLATFORMS]
+    if seen_it:
+        # Seen it is the owner saying they finished it, wherever the plays stop.
+        lines.append("You marked it Seen it, so you have finished it.")
+    elif real:
+        hours = sum(e.watched_duration.total_seconds() for e in real) / 3600
+        last = max(real, key=lambda e: e.timestamp)
+        lines.append(f"You have watched {hours:.1f} hours of it, last on {last.timestamp:%B %d, %Y}.")
+        if meta.content_type == "tv":
+            episodes = len({e.title for e in real})
+            lines.append(f'You have played {episodes} episode(s); the last was "{last.title}".')
+    elif matching or marked:
+        lines.append("You have marked it as watched, but there is no record of how much. "
+                     "Do not guess how far you got.")
+    else:
+        lines.append("You have not watched any of it.")
+    rating = ctx.user_state.get_rating(meta) if ctx.user_state else None
+    if rating == user_store.RATING_MORE:
+        lines.append("You marked it Loved.")
+    elif rating == user_store.RATING_LESS:
+        lines.append("You marked it Not for me.")
+    return "\n".join(lines)
 
-    total_hours = sum(e.watched_duration.total_seconds() for e in matching) / 3600
-    ct = matching[0].content_type
-    lookup_title = matching[0].series_name if ct == 'tv' else matching[0].title
-    meta = ctx.tmdb_client.get_metadata(lookup_title, ct)
-    if meta:
-        attach_imdb_ratings([meta], ctx.tmdb_client)
-    desc = enrich(meta, ctx.cache_dir, ctx.llm) if meta else target
+
+def _verdict_title_facts(meta: TmdbMetadata, ctx: RecommendContext) -> str:
+    lines = []
+    if meta.rating:
+        source = "IMDb" if meta.rating_source == "imdb" else "TMDB"
+        lines.append(f"{source} rating: {meta.rating:.1f}/10.")
+    if meta.content_type == "tv":
+        try:
+            details = ctx.tmdb_client.fetch_tv_series_details(meta.tmdb_id)
+        except Exception as exc:
+            log.warning("Could not fetch show details for %r: %s", meta.title, exc)
+            details = {}
+        if details.get("number_of_seasons"):
+            lines.append(f'{details["number_of_seasons"]} season(s), '
+                         f'{details.get("number_of_episodes") or "?"} episodes.')
+        if details.get("status"):
+            lines.append(f'Status: {details["status"]}.')
+    elif meta.runtime_minutes:
+        lines.append(f"Runtime: {meta.runtime_minutes} minutes.")
+    if meta.release_year:
+        lines.append(f"First released: {meta.release_year}.")
+    return "\n".join(lines)
+
+
+def _handle_title_verdict(query: str, intent: QueryIntent, ctx: RecommendContext) -> list[Recommendation]:
+    """Answer one-title questions: would I like X, should I watch or finish X."""
+    target = intent.similar_to[0] if intent.similar_to else query
+    log.debug("Handling title verdict for target: %r", target)
+
+    meta = _verdict_lookup(target, intent.content_type, ctx)
+    if not meta:
+        return [Recommendation(
+            title=target,
+            content_type=intent.content_type if intent.content_type != "both" else "tv",
+            score=0.0, vote_average=0.0, genres=[],
+            explanation=f'I couldn\'t find "{target}" on TMDB. Check the spelling or try the full title.',
+        )]
+    attach_imdb_ratings([meta], ctx.tmdb_client)
+    desc = enrich(meta, ctx.cache_dir, ctx.llm)
 
     prompt = (
-        f'A user has watched {total_hours:.1f} hours of "{target}".\n\n'
-        f'About "{target}": {desc}\n\n'
+        f'The person you are talking to asked: "{query}"\n\n'
+        f'About "{meta.title}": {desc}\n\n'
+        f'Facts about it:\n{_verdict_title_facts(meta, ctx)}\n\n'
+        f'Their history with it:\n{_verdict_watch_facts(meta, ctx)}\n\n'
         f'Their taste profile:\n{whole_profile(ctx)}\n\n'
-        'Should they continue watching? Give a direct yes/no with 1-2 sentences of reasoning.'
+        'Answer them directly, speaking to them as "you". Start with a clear yes, no or '
+        'probably, then give one or two concrete reasons in one or two short plain sentences. '
+        'Use the facts above when they matter, such as how many seasons there are or '
+        'whether the show has ended. Do not quote or paraphrase the taste profile\'s wording, '
+        'and do not mention watch time unless it is given above. Plain text only, no markdown.'
     )
     response_text = ctx.llm.generate(prompt, role="reason", max_tokens=config.TOKENS_ABANDONED,
                                       timeout=config.TIMEOUT_REASON)
 
+    providers = []
+    if ctx.providers_cache_dir:
+        providers = ctx.tmdb_client.get_watch_providers(
+            meta.tmdb_id, meta.content_type, ctx.watch_region, ctx.providers_cache_dir,
+        )
     return [Recommendation(
-        title=target,
-        content_type=ct,
+        title=meta.title,
+        content_type=meta.content_type,
         score=0.5,
-        vote_average=meta.rating if meta else 0.0,
-        genres=meta.genres if meta else [],
-        explanation=response_text.strip(),
-        rating_source=meta.rating_source if meta else "tmdb",
+        vote_average=meta.rating,
+        genres=meta.genres,
+        explanation=_MARKDOWN.sub("", response_text).strip(),
+        streaming_providers=providers,
+        rating_source=meta.rating_source,
     )]
 
 
@@ -580,6 +738,10 @@ _MORE_LIKE_N = re.compile(r'^more like #?(\d+)', re.IGNORECASE)
 # trips. Candidates are still appended serially afterward to keep dedup
 # deterministic.
 _CANDIDATE_FETCH_CONCURRENCY = 8
+
+
+# A suggested name's show or movie match with under a fifth of the other's votes is dropped.
+_LESSER_MATCH_RATIO = 5
 
 
 def _parallel_fetch(fn, items: list):
@@ -777,8 +939,8 @@ def ask(
     if exclude_titles:
         extra_excludes = set(extra_excludes) | set(exclude_titles)
 
-    if intent.special_intent == 'abandoned':
-        return _handle_abandoned(query, intent, ctx)
+    if intent.special_intent in ('title_verdict', 'abandoned'):
+        return _handle_title_verdict(query, intent, ctx)
 
     profile_for_prompt = _profile_for_prompt(ctx, intent)
     feedback_block = build_feedback_block()
@@ -858,7 +1020,9 @@ def ask(
                                              similar_to=intent.similar_to,
                                              already_seen=already_seen,
                                              context_note=context_note,
-                                             feedback_block=feedback_block)
+                                             feedback_block=feedback_block,
+                                             year_from=effective_year_from,
+                                             year_to=intent.year_to)
         log.debug("LLM suggested %d titles: %s", len(suggestions), suggestions)
         suggested_titles.update(suggestions)
         suggestion_count = 0
@@ -866,13 +1030,26 @@ def ask(
 
         def _resolve(task):
             title, ct = task
-            return ct, ctx.tmdb_client.get_metadata(title, ct)
+            return title, ct, ctx.tmdb_client.get_metadata(title, ct)
 
+        # A name can match a show and a movie ("Happy Valley": the crime series and a
+        # small documentary). Drop a match far less known than the other one; keep
+        # both when both are well known ("Fargo").
+        matches_by_title: dict[str, list[TmdbMetadata]] = {}
         for resolved in _parallel_fetch(_resolve, suggestion_tasks):
             if not resolved:
                 continue
-            ct, meta = resolved
-            if meta and meta.content_type == ct and _append_candidate(
+            title, ct, meta = resolved
+            if meta and meta.content_type == ct:
+                matches_by_title.setdefault(title, []).append(meta)
+
+        kept_matches = []
+        for matches in matches_by_title.values():
+            top_votes = max(m.vote_count for m in matches)
+            kept_matches += [m for m in matches if m.vote_count * _LESSER_MATCH_RATIO >= top_votes]
+
+        for meta in kept_matches:
+            if _append_candidate(
                     candidates, seen_ids, meta, ctx, extra_excludes, intent):
                 suggestion_count += 1
                 if meta.tmdb_id is not None:
@@ -919,9 +1096,12 @@ def ask(
         # Keep only what is on the requested services before ranking. Ranking
         # first and filtering after let a pool mostly on other services fill
         # every ranked slot, leaving nothing on the service the user asked for.
+        # Compared by brand, since TMDB lists tiers and resells under several
+        # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
         requested_platforms = [
-            PLATFORM_ALIASES.get(p.lower(), p) for p in (intent.platforms or [])
-        ] or [PLATFORM_ALIASES.get(p.lower(), p) for p in config.STREAMING_PLATFORMS]
+            _canonical_provider(PLATFORM_ALIASES.get(p.lower(), p))
+            for p in (intent.platforms or config.STREAMING_PLATFORMS)
+        ]
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -929,7 +1109,7 @@ def ask(
                     c.tmdb_id, c.content_type, ctx.watch_region, ctx.providers_cache_dir),
                 candidates)
             on_platform = [c for c, names in zip(candidates, providers)
-                           if any(p in (names or []) for p in requested_platforms)]
+                           if _on_platforms(names, requested_platforms)]
             log.debug("On requested platforms %s: %d of %d candidates",
                       requested_platforms, len(on_platform), len(candidates))
             # The first round keeps the whole pool when nothing is on the
@@ -968,13 +1148,12 @@ def ask(
             candidates = kept
 
         log.debug("Enriching %d candidates", len(candidates))
-        meta_dict = {c.title: c for c in candidates}
+        # Keyed by identity: two candidates can share a title.
+        meta_dict = {enrichment_key(c): c for c in candidates}
         enrichments = enrich_batch(meta_dict, ctx.cache_dir, ctx.llm)
 
         # Annotate results with streaming provider data (and optionally filter by platform).
         if ctx.providers_cache_dir:
-            meta_by_title = {c.title: c for c in candidates}
-
             # Rank with a larger pool when platform filtering is active, so we have
             # enough candidates after discarding titles not on the requested service.
             rank_size = max(intent.top_n * 3, 15) if requested_platforms else intent.top_n
@@ -985,16 +1164,15 @@ def ask(
             annotated = []
             unfiltered = []
             for rec in results:
-                meta = meta_by_title.get(rec.title)
-                if meta and meta.content_type:
+                if rec.tmdb_id and rec.content_type:
                     providers = ctx.tmdb_client.get_watch_providers(
-                        meta.tmdb_id, meta.content_type,
+                        rec.tmdb_id, rec.content_type,
                         ctx.watch_region, ctx.providers_cache_dir,
                     )
                     rec.streaming_providers = providers
                 unfiltered.append(rec)
                 if requested_platforms:
-                    if not any(p in rec.streaming_providers for p in requested_platforms):
+                    if not _on_platforms(rec.streaming_providers, requested_platforms):
                         log.debug("Filtering out %r — not on requested platforms %s", rec.title, requested_platforms)
                         continue
                 annotated.append(rec)
@@ -1011,6 +1189,9 @@ def ask(
             if first_round and not annotated and unfiltered and requested_platforms:
                 log.debug("Platform filter removed all results — returning unfiltered top %d", intent.top_n)
                 annotated = unfiltered[:intent.top_n]
+                # Tell the user these are not on what they asked for.
+                for rec in annotated:
+                    rec.not_on_platforms = list(requested_platforms)
 
             return annotated
 
@@ -1039,12 +1220,19 @@ def ask(
         if config.MIN_RATING > 0:
             fresh = [c for c in fresh if c.rating >= config.MIN_RATING]
         if fresh:
-            seen_titles = {r.title for r in results}
-            results += [r for r in _rank_pool(fresh, context_note, first_round=False) if r.title not in seen_titles]
+            seen = {(r.content_type, r.tmdb_id) for r in results}
+            results += [r for r in _rank_pool(fresh, context_note, first_round=False)
+                        if (r.content_type, r.tmdb_id) not in seen]
             results.sort(key=lambda r: r.score, reverse=True)
             results = results[:intent.top_n]
         elif not discover_full and not suggested_any:
             break   # both sources are out of titles; another round would find nothing
+
+    # A refill can add a pick that is on the requested service next to
+    # first-round fallback picks; "nothing on X fit" is then false.
+    if any(not r.not_on_platforms for r in results):
+        for r in results:
+            r.not_on_platforms = []
 
     if conv_ctx is not None:
         conv_ctx.last_intent = intent
@@ -1059,6 +1247,8 @@ def _generate_suggestions(
     already_seen: list[str] | None = None,
     context_note: str | None = None,
     feedback_block: str = "",
+    year_from: int | None = None,
+    year_to: int | None = None,
 ) -> list[str]:
     """Ask LLM to suggest specific titles based on query and taste profile."""
     seen_ctx = ""
@@ -1069,6 +1259,15 @@ def _generate_suggestions(
         similar_ctx = f'\nThe user specifically wants something like: {", ".join(similar_to)}.\n'
     # Refinements such as "more obscure" arrive here, so the request can override the defaults below.
     note_ctx = f'Notes on the request: {context_note}\n' if context_note else ''
+    # Titles outside the years are dropped later, so say so rather than waste slots.
+    if year_from and year_to:
+        years_ctx = f'Only titles released from {year_from} to {year_to} count. '
+    elif year_from:
+        years_ctx = f'Only titles released in {year_from} or later count. '
+    elif year_to:
+        years_ctx = f'Only titles released in {year_to} or earlier count. '
+    else:
+        years_ctx = ''
 
     prompt = (
         f'A user asked for: "{query}"\n'
@@ -1082,7 +1281,7 @@ def _generate_suggestions(
         'movies, specials, episodes, documentaries about the subject, or anime unless asked. '
         'The user has seen about 2,000 titles including most famous classics, so list more '
         'than you think is needed; anything already seen is removed automatically. '
-        f'{seen_ctx}\n'
+        f'{years_ctx}{seen_ctx}\n'
         'Return ONLY a JSON array of exact title strings.'
     )
     response_text = client.generate(prompt, role="reason", max_tokens=config.TOKENS_SUGGESTIONS,

@@ -20,10 +20,17 @@ Scoring and profile-related changes need a profile rebuild, and the app tells yo
 
 ### Keys
 
-The Keys section sets TMDB, TheTVDB, the AI provider keys, and Plex.
+The Keys section sets TMDB, TheTVDB, the AI provider keys, Plex, and Radarr and Sonarr.
 It shows whether each key is set, whether it came from the page or from the environment (`.env`), and its last four characters. The full key is never shown again.
 A key saved here goes into `data/keys.env` on the server and wins over `.env`. It works from the next page you open, with no restart.
 Remove the saved value to go back to the one in `.env`.
+
+### Radarr and Sonarr
+
+With a Radarr or Sonarr address and API key saved under Keys, **Test connection** checks them and lists that service's root folders and quality profiles.
+Pick where each one puts what the watchlist sends it, then **Save**. Left on the first one, a service uses its own first root folder and quality profile.
+This section's **Save** saves only these choices; the keys have their own.
+See [Send to Radarr or Sonarr](/guides/watchlist-and-searches/#send-to-radarr-or-sonarr) for the watchlist button.
 
 ### Watch-history exports
 
@@ -46,7 +53,7 @@ A provider with saved watch events can't be turned off here, because the next re
 
 - **Logs** shows the app log in the browser.
 - `/status` returns JSON with the provider, models, cache counts, when the profile was built, when IMDb ratings were refreshed, and any running background jobs.
-- `/healthz` returns `ok`, `busy`, or `not ready`, for monitoring.
+- `/healthz` returns `ok`, `busy`, or `not ready`, and the running version, for monitoring.
 
 ## Password
 
