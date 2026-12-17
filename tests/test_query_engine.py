@@ -1660,9 +1660,53 @@ def test_empty_platform_search_gets_one_unrestricted_suggestion_pass():
     assert [r.title for r in results] == ["Hulu Show"]
     assert results[0].not_on_platforms == ["Netflix"]
     suggestion_prompts = [p for p in prompts if p.startswith("A user asked for")]
-    assert len(suggestion_prompts) == 2
+    # Round 1 restricted, the rescue pass unrestricted, then one more restricted
+    # round before the search gives up and returns the alternative.
+    assert len(suggestion_prompts) == 3
     assert "Only titles streaming on Netflix" in suggestion_prompts[0]
     assert "Only titles streaming on" not in suggestion_prompts[1]
+    assert "Ignore streaming availability" in suggestion_prompts[1]
+    assert "Only titles streaming on Netflix" in suggestion_prompts[2]
+
+
+def test_fallback_picks_wait_for_an_on_platform_match():
+    hulu_show = make_meta("Hulu Show", tmdb_id=5, content_type="movie")
+    netflix_show = make_meta("Netflix Show", tmdb_id=6, content_type="movie")
+    tmdb = MagicMock()
+    # Discover finds nothing in the first round; the second refill reaches the Netflix title.
+    tmdb.search_by_filters.side_effect = [[], [], [netflix_show]]
+    tmdb.get_metadata.return_value = hulu_show
+    tmdb.get_watch_providers.side_effect = (
+        lambda tmdb_id, *a: ["Netflix"] if tmdb_id == 6 else ["Hulu"])
+
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if prompt.startswith("A user asked for"):
+            # A compliant model omits off-platform titles when the prompt says so.
+            return "[]" if "Only titles streaming on" in prompt else '["Hulu Show"]'
+        if "Hulu Show" in prompt:
+            return _ranked("Hulu Show")
+        return _ranked("Netflix Show")
+
+    llm = MagicMock()
+    llm.provider = "mock"
+    llm.generate.side_effect = generate
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy movies on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    # The Hulu title waited; the bounded search kept going and found the Netflix one.
+    assert [r.title for r in results] == ["Netflix Show"]
+    assert results[0].not_on_platforms == []
+    rank_prompts = [p for p in prompts if not p.startswith("A user asked for")]
+    # The fallback pass told the ranker not to judge streaming availability.
+    assert "Streaming availability does not count against fit" in rank_prompts[0]
+    assert "Streaming availability does not count against fit" not in rank_prompts[-1]
 
 
 def test_ranking_sees_only_titles_on_the_requested_platform():
