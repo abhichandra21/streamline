@@ -1630,6 +1630,41 @@ def test_refill_never_falls_back_to_off_platform_titles():
     assert [r.title for r in results] == ["Off A"]
 
 
+def test_empty_platform_search_gets_one_unrestricted_suggestion_pass():
+    hulu_show = make_meta("Hulu Show", tmdb_id=5, content_type="movie")
+    tmdb = MagicMock()
+    tmdb.search_by_filters.return_value = []
+    tmdb.get_metadata.return_value = hulu_show
+    tmdb.get_watch_providers.return_value = ["Hulu"]
+
+    prompts = []
+
+    def generate(prompt, **kwargs):
+        prompts.append(prompt)
+        if prompt.startswith("A user asked for"):
+            # A compliant model omits off-platform titles when the prompt says so.
+            return "[]" if "Only titles streaming on" in prompt else '["Hulu Show"]'
+        return _ranked("Hulu Show")
+
+    llm = MagicMock()
+    llm.provider = "mock"
+    llm.generate.side_effect = generate
+    ctx = _request_ctx(tmdb, llm)
+    ctx.providers_cache_dir = "/tmp/test_providers"
+
+    with patch("recommender.query_engine.enrich_batch", return_value={}):
+        results = ask("spy series on Netflix", ctx,
+                      intent_override=_request_intent(top_n=1, platforms=["netflix"]))
+
+    # The unrestricted pass feeds the off-platform fallback instead of returning nothing.
+    assert [r.title for r in results] == ["Hulu Show"]
+    assert results[0].not_on_platforms == ["Netflix"]
+    suggestion_prompts = [p for p in prompts if p.startswith("A user asked for")]
+    assert len(suggestion_prompts) == 2
+    assert "Only titles streaming on Netflix" in suggestion_prompts[0]
+    assert "Only titles streaming on" not in suggestion_prompts[1]
+
+
 def test_ranking_sees_only_titles_on_the_requested_platform():
     off = [make_meta(f"Off {i}", tmdb_id=i, content_type="movie") for i in range(1, 4)]
     on = make_meta("On Netflix", tmdb_id=9, content_type="movie")

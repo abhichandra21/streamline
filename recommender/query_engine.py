@@ -1020,8 +1020,10 @@ def ask(
     # Source 2: LLM suggestions (semantic, taste-aware — always runs)
     suggestion_keys: set[tuple[str, int]] = set()   # taste-aware picks to protect from the trim
     suggested_titles: set[str] = set()   # every title the LLM named, kept or filtered out
+    requested_platforms = _requested_platform_brands(intent.platforms)
 
-    def _add_suggestions(already_seen: list[str] | None = None) -> bool:
+    def _add_suggestions(already_seen: list[str] | None = None,
+                         restrict_platforms: bool = True) -> bool:
         """Add LLM suggestions. Returns True if the LLM named any title."""
         log.debug("Fetching LLM suggestions for semantic coverage (similar_to=%s)", intent.similar_to)
         suggestions = _generate_suggestions(query, profile_for_prompt, ctx.llm,
@@ -1031,7 +1033,7 @@ def ask(
                                              feedback_block=feedback_block,
                                              year_from=effective_year_from,
                                              year_to=intent.year_to,
-                                             platforms=_requested_platform_brands(intent.platforms),
+                                             platforms=requested_platforms if restrict_platforms else None,
                                              region=ctx.watch_region)
         log.debug("LLM suggested %d titles: %s", len(suggestions), suggestions)
         suggested_titles.update(suggestions)
@@ -1077,11 +1079,14 @@ def ask(
         candidates = [c for c in candidates if c.rating >= config.MIN_RATING]
 
     def _rank_pool(candidates: list[TmdbMetadata], context_note: str | None,
-                   first_round: bool = True, platform_first: bool = True) -> list[Recommendation]:
+                   first_round: bool = True, platform_first: bool = True,
+                   allow_platform_fallback: bool = False) -> list[Recommendation]:
         """Runtime-filter, trim, enrich, rank, and platform-filter one pool of candidates.
 
         Only the first round may relax the runtime limit or the platform filter;
         a refill must not sneak in titles the request rules out.
+        The exception is the unrestricted suggestion pass after a platform search
+        came back empty: its picks fall back like the first round's.
         """
         pool, pool_note = candidates, context_note   # for the unfiltered retry below
         # Runtime is a hard filter when known, applied once over the whole pool so a
@@ -1108,7 +1113,6 @@ def ask(
         # every ranked slot, leaving nothing on the service the user asked for.
         # Compared by brand, since TMDB lists tiers and resells under several
         # names ("Paramount Plus Premium", "HBO Max Amazon Channel").
-        requested_platforms = _requested_platform_brands(intent.platforms)
         narrowed = False
         if platform_first and ctx.providers_cache_dir and requested_platforms and candidates:
             providers = _parallel_fetch(
@@ -1121,7 +1125,7 @@ def ask(
                       requested_platforms, len(on_platform), len(candidates))
             # The first round keeps the whole pool when nothing is on the
             # platforms, so the unfiltered fallback below still has results.
-            if on_platform or not first_round:
+            if on_platform or not (first_round or allow_platform_fallback):
                 narrowed = len(on_platform) < len(candidates)
                 candidates = on_platform
 
@@ -1188,12 +1192,13 @@ def ask(
 
             # Nothing on the platforms survived ranking: rank the whole pool once
             # more, so the unfiltered fallback still has off-platform picks to show.
-            if first_round and not annotated and narrowed:
+            if (first_round or allow_platform_fallback) and not annotated and narrowed:
                 log.debug("No on-platform pick survived ranking; ranking the whole pool")
                 return _rank_pool(pool, pool_note, platform_first=False)
 
             # If platform filter removed everything, fall back to unfiltered results
-            if first_round and not annotated and unfiltered and requested_platforms:
+            if ((first_round or allow_platform_fallback) and not annotated
+                    and unfiltered and requested_platforms):
                 log.debug("Platform filter removed all results — returning unfiltered top %d", intent.top_n)
                 annotated = unfiltered[:intent.top_n]
                 # Tell the user these are not on what they asked for.
@@ -1209,6 +1214,12 @@ def ask(
 
     results = _rank_pool(candidates, context_note)
 
+    # An empty result with platforms requested means the platform-restricted
+    # suggestions and Discover found nothing on the services. The unfiltered
+    # fallback needs off-platform titles, so allow one unrestricted suggestion
+    # pass; its picks fall back like the first round's.
+    unrestricted_pass = bool(requested_platforms) and not results
+
     # Ranking, the runtime filter, and the score cutoff can all leave fewer than
     # asked for. Go back for more, a hard-capped couple of times: reach further
     # down Discover and ask the LLM for other titles, telling it what has been
@@ -1220,15 +1231,19 @@ def ask(
                   len(results), intent.top_n, round_no)
         before = len(candidates)
         discover_full = _add_discover(_DISCOVER_SIZE * (round_no + 1)) if discover_cts else False
+        allow_fallback = unrestricted_pass
+        unrestricted_pass = False
         suggested_any = _add_suggestions(
-            sorted({c.title for c in candidates} | extra_excludes | suggested_titles)[:_REFILL_SEEN_MAX])
+            sorted({c.title for c in candidates} | extra_excludes | suggested_titles)[:_REFILL_SEEN_MAX],
+            restrict_platforms=not allow_fallback)
         fresh = candidates[before:]
         attach_imdb_ratings(fresh, ctx.tmdb_client)
         if config.MIN_RATING > 0:
             fresh = [c for c in fresh if c.rating >= config.MIN_RATING]
         if fresh:
             seen = {(r.content_type, r.tmdb_id) for r in results}
-            results += [r for r in _rank_pool(fresh, context_note, first_round=False)
+            results += [r for r in _rank_pool(fresh, context_note, first_round=False,
+                                              allow_platform_fallback=allow_fallback)
                         if (r.content_type, r.tmdb_id) not in seen]
             results.sort(key=lambda r: r.score, reverse=True)
             results = results[:intent.top_n]
