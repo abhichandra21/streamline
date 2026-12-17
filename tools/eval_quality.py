@@ -12,8 +12,9 @@ The real library is never written to. --code takes the code from another
 checkout, such as a fix worktree, while the data still comes from this one.
 --set changes a top-level setting in the copy's config.local.yaml only.
 
-Every LLM call goes through ClaudeCodeClient below, so it uses the Claude
-subscription of the logged-in `claude` CLI and no API key. TMDB_API_KEY is needed.
+LLM calls use the app's own client, the same one search uses. The provider must
+be tollfree, so the eval runs on the subscription and never bills an API; run it
+where tollfree is reachable (the home server). TMDB_API_KEY is needed.
 """
 import argparse
 import json
@@ -29,66 +30,17 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from recommender.llm import LLMClient, UsageStats
-
 REPO = Path(__file__).resolve().parent.parent
 EVALS_DIR = REPO / "data/evals"
 # Prose profile batches are cached; without clearing them a rebuild makes no LLM calls.
 _SKIP_CACHE = {"profile_batches", "logs"}
+_PAID_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY")
 
 
-class ClaudeCodeClient(LLMClient):
-    """Claude models through the local `claude -p` CLI, billed to a Claude subscription.
-
-    The call is stripped down to match AnthropicClient: empty system prompt, no
-    tools, no settings or MCP servers. Two differences remain. Sonnet still thinks
-    on long prompts, which the API client turns off, and organization-managed
-    instructions are always added. The CLI has no output cap, so max_tokens
-    truncation is not reproduced. Usage cost is what the tokens would cost on the API.
-    """
-
-    provider = "claude-code"
-
-    def __init__(self, models: dict[str, object]):
-        self.models = models
-        self.usage = UsageStats()
-        # Without this the CLI bills the API key instead of the subscription.
-        self._env = {k: v for k, v in os.environ.items()
-                     if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
-        self._env["MAX_THINKING_TOKENS"] = "0"
-
-    def generate(self, prompt: str, role: str = "reason",
-                 max_tokens: int = 1000, timeout: float = 30.0) -> str:
-        model = self.models.get(role, self.models.get("reason", "claude-sonnet-5-5"))
-        cmd = ["claude", "-p", "--model", model, "--output-format", "json",
-               "--system-prompt", "", "--tools", "", "--setting-sources", "",
-               "--strict-mcp-config", "--no-session-persistence"]
-        t0 = time.monotonic()
-        # The CLI adds its own startup time, so allow well beyond the API timeout.
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                              env=self._env, timeout=max(timeout * 4, 120))
-        latency_ms = (time.monotonic() - t0) * 1000
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            raise RuntimeError(f"claude -p failed (model={model}, exit={proc.returncode}): "
-                               f"{(proc.stderr or proc.stdout).strip()[-500:]}")
-        if data.get("is_error"):
-            raise RuntimeError(f"claude -p failed (model={model}): {data.get('result')}")
-        usage = data.get("usage") or {}
-        self.usage.record(
-            model=model,
-            input_t=usage.get("input_tokens", 0),
-            output_t=usage.get("output_tokens", 0),
-            latency_ms=latency_ms,
-        )
-        self.was_truncated = False
-        return data.get("result") or ""
-
-
-def _claude_code_client() -> ClaudeCodeClient:
-    import config
-    return ClaudeCodeClient(models=config.LLM_MODELS["anthropic"])
+def _require_tollfree(provider: str | None) -> None:
+    if provider != "tollfree":
+        raise SystemExit(f"The eval runs only on provider tollfree, so it never bills an API; "
+                         f"this checkout uses {provider!r}. Run it on the home server.")
 
 
 def _load_dotenv() -> None:
@@ -104,9 +56,9 @@ def _load_dotenv() -> None:
 
 def _env() -> dict[str, str]:
     env = dict(os.environ)
-    # Any call that bypasses the claude-code provider fails instead of spending API money.
-    env["ANTHROPIC_API_KEY"] = "eval-runs-use-the-claude-subscription"
-    env["LLM_PROVIDER"] = "anthropic"
+    # Any call that reaches a paid API fails instead of spending money.
+    for key in _PAID_KEYS:
+        env[key] = "eval-runs-use-tollfree"
     return env
 
 
@@ -150,6 +102,7 @@ def _copy_library(code_dir: Path, root: Path) -> None:
     finally:
         src.close()
         dst.close()
+    # Not data/keys.env: its paid API keys would win over the replaced ones in _env().
     for name in ("data/overrides.json", "data/manual", "config.local.yaml"):
         path = REPO / name
         if path.is_dir():
@@ -189,7 +142,6 @@ def _profile() -> None:
     from recommender.log import setup_logging
 
     setup_logging()
-    setup.create_client = lambda provider=None: _claude_code_client()
     setup.run_setup(refresh_profile=True)
 
 
@@ -203,7 +155,6 @@ def _search(searches: Path, out: Path) -> None:
 
     # LOG_LEVEL=DEBUG puts the full pipeline trace in searches.log.
     setup_logging()
-    cli.create_client = lambda provider=None: _claude_code_client()
     ctx = cli.load_context()
     watched = ctx.watch_index.normalized_titles
     runs = []
@@ -231,7 +182,8 @@ def _search(searches: Path, out: Path) -> None:
     out.write_text(json.dumps({"searches": runs, "llm_calls": usage.calls,
                                "input_tokens": usage.input_tokens,
                                "output_tokens": usage.output_tokens,
-                               "models": dict(config.LLM_MODELS.get("anthropic", {}))}, indent=2))
+                               "provider": ctx.llm.provider,
+                               "models": dict(config.LLM_MODELS.get(config.LLM_PROVIDER or "", {}))}, indent=2))
 
 
 def _library_context(run_dir: Path) -> None:
@@ -286,8 +238,8 @@ def main() -> None:
         raise SystemExit("TMDB_API_KEY is not set")
     if not args.searches.exists():
         raise SystemExit(f"No searches file at {args.searches}. /grade-quality writes one.")
-    if shutil.which("claude") is None:
-        raise SystemExit("The claude CLI is not on PATH")
+    import config
+    _require_tollfree(config.LLM_PROVIDER)
 
     run_dir = EVALS_DIR / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True)

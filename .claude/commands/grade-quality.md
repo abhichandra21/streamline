@@ -5,7 +5,7 @@ argument-hint: "[run | grade | both] (default both)"
 
 Grade how good Streamline's search results and taste profile are on the owner's real library.
 The owner does not supply expectations. You judge from the library itself, with the fixed scorecard below.
-All AI calls in the eval go through the Claude subscription (the `claude` CLI), never the API.
+All AI calls in the eval go through the app's own client on provider tollfree, never a paid API. Run it on the home server, where tollfree runs.
 
 Argument: `$ARGUMENTS`. `run` only runs the eval, `grade` only grades the latest run, anything else does both.
 
